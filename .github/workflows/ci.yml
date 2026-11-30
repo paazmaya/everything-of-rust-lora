@@ -37,27 +37,40 @@ jobs:
       - name: Install uv
         uses: chainguard-actions/astral-sh-setup-uv@d074662c6bd48040f94d5f5eeae1479d285f0177 # v10.3.3
         with:
-          version: "latest"
+          version: "0.13.7"
           python-version: "3.14"
-          cache-dependency-glob: "pyproject.toml"
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
 
       - name: Set up Python 3.14
         run: uv python install 3.14
 
       - name: Install dependencies
-        run: uv sync --dev
+        run: uv sync --locked --dev
 
       - name: Run Ruff Linter
-        run: uv run ruff check .
+        run: uv run --locked ruff check .
 
       - name: Run Ruff Format Check
-        run: uv run ruff format --check .
+        run: uv run --locked ruff format --check .
 
       - name: Run Pytest with Coverage
-        run: uv run pytest
+        id: pytest
+        run: uv run --locked pytest
+
+      - name: Verify coverage report
+        id: coverage_report
+        if: ${{ !cancelled() && steps.pytest.outcome != 'skipped' }}
+        run: test -s coverage.xml
 
       - name: SonarCloud Scan
+        if: ${{ !cancelled() && steps.coverage_report.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: chainguard-actions/SonarSource-sonarqube-scan-action@43df256a783c68d883d9e02746cded2bd1e1258b # v8.4.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Explain skipped SonarCloud scan
+        if: ${{ !cancelled() && steps.coverage_report.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: echo "::notice::SonarCloud scan skipped because fork pull requests cannot access SONAR_TOKEN."
