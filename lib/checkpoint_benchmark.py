@@ -5,16 +5,16 @@ import hashlib
 import json
 import logging
 import random
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import numpy as np
 import torch
-from accelerate.utils import broadcast_object_list
 from transformers import TrainerCallback, TrainerControl, TrainerState, TrainingArguments
 
 from .config import TrainingConfig
@@ -37,14 +37,24 @@ PROBE_IDS = (
 MAX_NEW_TOKENS = 256
 
 
-def _release_inference_memory(device: torch.device) -> None:
+class BroadcastObjectList(Protocol):
+    def __call__(self, object_list: list[bool], *, from_process: int) -> None: ...
+
+
+broadcast_object_list = cast(
+    BroadcastObjectList,
+    getattr(import_module("accelerate.utils"), "broadcast_object_list"),  # noqa: B009
+)
+
+
+def release_inference_memory(device: torch.device) -> None:
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
 
 @contextmanager
-def isolated_inference(model: Any, device: torch.device) -> Iterator[None]:
+def isolated_inference(model: Any, device: torch.device) -> Generator[None]:
     python_rng = random.getstate()
     numpy_rng = np.random.get_state()
     mps_rng = torch.mps.get_rng_state() if device.type == "mps" else None
@@ -62,7 +72,9 @@ def isolated_inference(model: Any, device: torch.device) -> Iterator[None]:
     cache = model.config.use_cache
     cuda_devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
     try:
-        with torch.random.fork_rng(devices=cuda_devices), torch.inference_mode():
+        torch_random: Any = torch.random
+        fork_rng = torch_random.fork_rng
+        with fork_rng(devices=cuda_devices), torch.inference_mode():
             model.eval()
             model.config.use_cache = True
             yield
@@ -116,10 +128,10 @@ class CheckpointBenchmarkCallback(TrainerCallback):
         state: TrainerState,
         control: TrainerControl,
         **kwargs: Any,
-    ) -> TrainerControl:
+    ) -> None:
+        del control
         event = "resume_baseline" if state.global_step else "baseline"
         self._run(event, args, state, kwargs["model"])
-        return control
 
     def on_save(
         self,
@@ -127,9 +139,9 @@ class CheckpointBenchmarkCallback(TrainerCallback):
         state: TrainerState,
         control: TrainerControl,
         **kwargs: Any,
-    ) -> TrainerControl:
+    ) -> None:
+        del control
         self._run("checkpoint", args, state, kwargs["model"])
-        return control
 
     def _run(
         self,
@@ -159,7 +171,7 @@ class CheckpointBenchmarkCallback(TrainerCallback):
         model: Any,
     ) -> None:
         device = next(model.parameters()).device
-        results = []
+        results: list[dict[str, Any]] = []
         self.logger.info(
             "Running four checkpoint benchmark probes (%s, step %s)", event, state.global_step
         )
@@ -187,7 +199,7 @@ class CheckpointBenchmarkCallback(TrainerCallback):
                     inputs["input_ids"].shape[1],
                     MAX_NEW_TOKENS,
                 )
-                result = {
+                result: dict[str, Any] = {
                     "id": item["id"],
                     "type": item["type"],
                     "question": item["question"],
@@ -198,20 +210,24 @@ class CheckpointBenchmarkCallback(TrainerCallback):
                     **score_item(completion["response"], item),
                 }
                 if completion["finish_reason"] == "length":
-                    result["review_reasons"].append("output_token_limit")
+                    review_reasons = cast(list[str], result["review_reasons"])
+                    review_reasons.append("output_token_limit")
                     result["rubric_pass"] = False
                 results.append(result)
                 del tokens, inputs
-        _release_inference_memory(device)
-        report = {
+        release_inference_memory(device)
+        summary = summarize(results)
+        report: dict[str, Any] = {
             "run_id": self.run_id,
             "timestamp": datetime.now(UTC).isoformat(),
             "event": event,
             "step": state.global_step,
             "epoch": state.epoch,
-            "checkpoint_path": str(Path(args.output_dir) / f"checkpoint-{state.global_step}")
-            if event == "checkpoint"
-            else None,
+            "checkpoint_path": (
+                str(Path(cast(str, args.output_dir)) / f"checkpoint-{state.global_step}")
+                if event == "checkpoint"
+                else None
+            ),
             "model_path": self.config.model_path,
             "benchmark_sha256": self.benchmark_sha256,
             "rubric_version": RUBRIC_VERSION,
@@ -226,7 +242,7 @@ class CheckpointBenchmarkCallback(TrainerCallback):
                 "prompt_format": "training_formatter",
                 "device": str(device),
             },
-            "summary": summarize(results),
+            "summary": summary,
             "results": results,
         }
         self.history_path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,7 +252,7 @@ class CheckpointBenchmarkCallback(TrainerCallback):
             "Checkpoint benchmark %s at step %s: %s/%s rubric passes; history: %s",
             event,
             state.global_step,
-            report["summary"]["rubric_pass_count"],
+            summary["rubric_pass_count"],
             len(self.items),
             self.history_path,
         )

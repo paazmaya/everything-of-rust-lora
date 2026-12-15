@@ -6,13 +6,12 @@ Write-Host " Starting Rust LoRA Data Pipeline" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
 if (-not $env:GITHUB_TOKEN) {
-    Write-Host "`nERROR: GITHUB_TOKEN environment variable is required!" -ForegroundColor Red
-    Write-Host "Set it with: " -ForegroundColor Red -NoNewline
-    Write-Host "`$env:GITHUB_TOKEN='your_github_token'" -ForegroundColor Yellow
-    exit 1
+    Write-Host "`nGITHUB_TOKEN is not set; GitHub collection will use unauthenticated rate limits.`n" -ForegroundColor Yellow
+}
+else {
+    Write-Host "`nGITHUB_TOKEN found. Proceeding with authenticated GitHub requests.`n" -ForegroundColor Green
 }
 
-Write-Host "`nGITHUB_TOKEN found. Proceeding with pipeline.`n" -ForegroundColor Green
 $previousRun = $env:RUST_LORA_RUN
 $env:RUST_LORA_RUN = [guid]::NewGuid().ToString()
 try {

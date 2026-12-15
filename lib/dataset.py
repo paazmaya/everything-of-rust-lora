@@ -153,6 +153,8 @@ def _split_document(
         current = candidate
     if current:
         parts.append(current)
+    else:
+        raise ValueError(f"{identity}: document has no content")
     return parts
 
 
@@ -161,7 +163,12 @@ def _expand_rows(dataset: Any, expanded: dict[int, list[dict[str, Any]]]) -> Any
         result: dict[str, list[Any]] = {key: [] for key in batch}
         result.setdefault("_source_row", [])
         for offset, index in enumerate(indices):
-            parts = expanded.get(index) or [{key: values[offset] for key, values in batch.items()}]
+            if index in expanded:
+                parts = expanded[index]
+                if not parts:
+                    raise ValueError(f"Expanded source row {index + 1} has no parts")
+            else:
+                parts = [{key: values[offset] for key, values in batch.items()}]
             for part in parts:
                 for key, values in result.items():
                     values.append(part.get(key, index + 1))
@@ -204,7 +211,7 @@ def check_training_lengths(
         meta = identities.get(index, row)
         source = meta.get("source_group") or meta.get("group") or meta.get("id") or ""
         identity = f"{data_file} row {index + 1} {source}".rstrip()
-        if meta.get("kind") != "document" or not row.get("output") or "input_ids" in row:
+        if meta.get("kind") != "document" or "input_ids" in row:
             raise ValueError(f"{identity}: {length} tokens (limit {limit})")
         expanded[index] = _split_document(row, formatter, tokenizer, limit, identity)
 

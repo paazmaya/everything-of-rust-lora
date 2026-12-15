@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import binascii
 import hashlib
 import logging
 import os
@@ -63,24 +64,21 @@ class GitHubCollector:
         self.output_base = RAW_DIR
         self.github_token = os.environ.get("GITHUB_TOKEN", "").strip()
         if not self.github_token:
-            logger.error(
-                "GITHUB_TOKEN environment variable is required. "
-                "GitHub collection cannot proceed without authentication due to rate limits.\n"
-                "Please set it with: export GITHUB_TOKEN='your_personal_access_token'\n"
-                "Generate a token at: https://github.com/settings/tokens (requires 'repo' and 'read:user' scopes)"
+            logger.warning(
+                "GITHUB_TOKEN is not set; GitHub collection will use unauthenticated rate limits."
             )
-            sys.exit(1)
 
         session = requests.Session()
-        session.headers.update(
-            {
-                "User-Agent": "RustLoRA/1.0",
-                "Authorization": f"Bearer {self.github_token}",
-                "Accept": "application/vnd.github+json",
-            }
-        )
+        headers = {
+            "User-Agent": "RustLoRA/1.0",
+            "Accept": "application/vnd.github+json",
+        }
+        if self.github_token:
+            headers["Authorization"] = f"Bearer {self.github_token}"
+        session.headers.update(headers)
         self.session = CachedSession(session)
-        self._validate_token()
+        if self.github_token:
+            self._validate_token()
 
         with open(CONFIG_DIR / "libraries.yaml") as f:
             self.config = yaml.safe_load(f)
@@ -172,8 +170,15 @@ class GitHubCollector:
                 data = r.json()
                 if data.get("encoding") == "base64":
                     return base64.b64decode(data["content"]).decode("utf-8")
-        except Exception:
-            pass
+        except (
+            KeyError,
+            TypeError,
+            UnicodeDecodeError,
+            ValueError,
+            binascii.Error,
+            requests.RequestException,
+        ) as exc:
+            logger.debug("Failed to read %s/%s@%s: %s", repo, path, ref or "main", exc)
         return None
 
     def _save_changelog_sections(

@@ -149,9 +149,7 @@ def build_conversion_metadata(
         "general.name": model_name,
         "general.basename": Path(base_model.rstrip("/")).name,
         "general.finetune": adapter_dir.name,
-        "general.description": (
-            "Merged Rust LoRA model produced by everything-of-rust-lora."
-        ),
+        "general.description": ("Merged Rust LoRA model produced by everything-of-rust-lora."),
         "general.quantized_by": "everything-of-rust-lora",
         "general.source.url": source_url,
         "general.repo_url": "https://github.com/paazmaya/everything-of-rust-lora",
@@ -178,9 +176,7 @@ def inspect_gguf(gguf_path: Path) -> dict[str, Any]:
 
 def _required_field(metadata: dict[str, Any], key: str) -> Any:
     value = metadata.get(key)
-    if value is None or value == "" or value == [] or (
-        key.endswith(".count") and int(value) < 1
-    ):
+    if value is None or value == "" or value == [] or (key.endswith(".count") and int(value) < 1):
         raise ValueError(f"GGUF is missing required metadata: {key}")
     return value
 

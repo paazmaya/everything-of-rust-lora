@@ -65,8 +65,11 @@ def get_http_headers() -> dict[str, str]:
                 logger.debug(
                     "Provided GITHUB_TOKEN unauthorized; proceeding with unauthenticated requests."
                 )
-        except Exception:
-            pass
+        except requests.RequestException as exc:
+            logger.debug(
+                "Could not validate GITHUB_TOKEN; proceeding without authentication: %s",
+                exc,
+            )
     return headers
 
 

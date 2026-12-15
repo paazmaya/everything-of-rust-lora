@@ -129,7 +129,7 @@ def cleanup_unsloth_patches() -> None:
             delattr(cuda, "current_device")
 
 
-def _get_default_target_device() -> str:
+def get_default_target_device() -> str:
     """Determine the default target device for rematerializing adapters."""
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return "mps"
@@ -199,7 +199,7 @@ def rematerialize_meta_adapters(
     """Ensure any LoRA adapter parameters residing on the 'meta' device (due to base model disk offload)
     are re-materialized with initialized storage on the active compute device.
     """
-    target_device = device if device is not None else _get_default_target_device()
+    target_device = device if device is not None else get_default_target_device()
 
     fixed_count = 0
     for _, module in model.named_modules():
@@ -208,7 +208,7 @@ def rematerialize_meta_adapters(
     return fixed_count
 
 
-def _extract_checkpoint_step(entry: os.DirEntry[str], require_valid: bool) -> int | None:
+def extract_checkpoint_step(entry: os.DirEntry[str], require_valid: bool) -> int | None:
     """Extract step number if entry is a valid checkpoint directory."""
     if not (entry.is_dir() and entry.name.startswith("checkpoint-")):
         return None
@@ -230,7 +230,7 @@ def get_latest_checkpoint(checkpoint_dir: str, require_valid: bool = True) -> st
         return None
     checkpoints: list[tuple[int, str]] = []
     for entry in os.scandir(checkpoint_dir):
-        step = _extract_checkpoint_step(entry, require_valid)
+        step = extract_checkpoint_step(entry, require_valid)
         if step is not None:
             checkpoints.append((step, entry.path))
     if not checkpoints:
@@ -493,7 +493,7 @@ def build_training_arguments(
         return TrainingArguments(**args_kwargs)
 
 
-def _find_latest_checkpoint(checkpoint_dir: str, fallback_dir: str | None = None) -> str | None:
+def find_latest_checkpoint(checkpoint_dir: str, fallback_dir: str | None = None) -> str | None:
     """Search for the latest valid checkpoint in checkpoint_dir or fallback_dir."""
     target = get_latest_checkpoint(checkpoint_dir)
     if (
@@ -530,7 +530,7 @@ def resolve_checkpoint_resumption(
             )
         return target_path
 
-    latest = _find_latest_checkpoint(checkpoint_dir, config.output_dir)
+    latest = find_latest_checkpoint(checkpoint_dir, config.output_dir)
     if not latest:
         logger.warning(
             f"No existing checkpoints found in {checkpoint_dir} or {config.output_dir} to resume from. Starting from scratch."

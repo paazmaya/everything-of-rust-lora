@@ -13,6 +13,8 @@ from lib.dataset import (
     ALPACA_PROMPT_TEMPLATE,
     CHATML_PROMPT_TEMPLATE,
     DEFAULT_RUST_SYSTEM_PROMPT,
+    _expand_rows,  # pyright: ignore[reportPrivateUsage]
+    check_training_lengths,
     format_alpaca_prompts,
     format_chatml_prompts,
     load_and_prepare_dataset,
@@ -230,6 +232,59 @@ def test_standalone_document_requires_explicit_kind(tmp_path: Path) -> None:
     result = load_and_prepare_dataset(str(path), format_chatml_prompts, tokenizer, limit)
     assert result[:]["output"] == ["first\n\n", "second"]
     assert result[:]["id"] == ["book", "book"]
+
+
+def test_empty_document_is_rejected_without_dropping_its_row(tmp_path: Path) -> None:
+    path = tmp_path / "train.jsonl"
+    _write_rows(path, _row(""))
+    provenance = path.with_suffix(".provenance.jsonl")
+    _write_rows(provenance, {"kind": "document"})
+    tokenizer = CharacterTokenizer()
+    with pytest.raises(ValueError, match="document has no content"):
+        load_and_prepare_dataset(str(path), format_chatml_prompts, tokenizer, 1)
+
+
+def test_list_datasets_are_expanded_when_document_parts_are_created(tmp_path: Path) -> None:
+    path = tmp_path / "train.jsonl"
+    output = "first paragraph\n\nsecond paragraph"
+    row = {**_row(output), "text": _chat(output)}
+    provenance = tmp_path / "provenance.jsonl"
+    _write_rows(provenance, {"kind": "document", "source_group": "book"})
+    tokenizer = CharacterTokenizer()
+    limit = len(tokenizer.encode(_chat("first paragraph\n\n")))
+    result = check_training_lengths(
+        [row],
+        tokenizer,
+        limit,
+        str(path),
+        format_chatml_prompts,
+        provenance=provenance,
+    )
+    assert [part["output"] for part in result] == [
+        "first paragraph\n\n",
+        "second paragraph",
+    ]
+
+    with pytest.raises(ValueError, match="has no parts"):
+        _expand_rows([row], {0: []})
+
+
+def test_tokenizer_is_required_for_sequence_limit(tmp_path: Path) -> None:
+    dataset = MagicMock()
+    dataset.map.return_value = dataset
+    with (
+        patch(
+            "lib.dataset.load_dataset",
+            return_value=dataset,
+        ),
+        pytest.raises(ValueError, match="tokenizer is required"),
+    ):
+        load_and_prepare_dataset(
+            str(tmp_path / "train.jsonl"),
+            format_chatml_prompts,
+            tokenizer=None,
+            max_seq_length=10,
+        )
 
 
 @pytest.mark.parametrize(

@@ -5,30 +5,36 @@ import logging
 import os
 import sys
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
 from lib.config import TrainingConfig
 from lib.engine import (
-    _extract_checkpoint_step,
-    _find_latest_checkpoint,
-    _get_default_target_device,
     build_training_arguments,
     cleanup_unsloth_patches,
     create_output_directories,
     execute_training_pipeline,
+    extract_checkpoint_step,
+    find_latest_checkpoint,
+    get_default_target_device,
     get_latest_checkpoint,
     get_optimal_dtype,
     load_model_and_tokenizer,
     patch_caching_allocator_warmup,
     rematerialize_meta_adapters,
     resolve_checkpoint_resumption,
+    resolve_device_map,
     run_sft_training,
     save_training_metadata,
     setup_logging,
 )
+
+
+def identity_prompt(value: dict[str, list[str]]) -> dict[str, list[str]]:
+    return value
 
 
 def test_setup_logging() -> None:
@@ -76,35 +82,35 @@ def test_extract_checkpoint_step(tmp_path: Any) -> None:
     sub_other = tmp_path / "other-dir"
     sub_other.mkdir()
     entry_other = next(os.scandir(str(tmp_path)))
-    assert _extract_checkpoint_step(entry_other, require_valid=True) is None
+    assert extract_checkpoint_step(entry_other, require_valid=True) is None
 
     # Directory with checkpoint- prefix but not a number
     sub_bad = tmp_path / "checkpoint-abc"
     sub_bad.mkdir()
     for entry in os.scandir(str(tmp_path)):
         if entry.name == "checkpoint-abc":
-            assert _extract_checkpoint_step(entry, require_valid=False) is None
+            assert extract_checkpoint_step(entry, require_valid=False) is None
 
     # File starting with checkpoint-
     file_entry = tmp_path / "checkpoint-50"
     file_entry.write_text("data")
     for entry in os.scandir(str(tmp_path)):
         if entry.name == "checkpoint-50" and not entry.is_dir():
-            assert _extract_checkpoint_step(entry, require_valid=False) is None
+            assert extract_checkpoint_step(entry, require_valid=False) is None
 
     # Directory with checkpoint-100 without trainer_state.json (require_valid=True)
     sub_100 = tmp_path / "checkpoint-100"
     sub_100.mkdir()
     for entry in os.scandir(str(tmp_path)):
         if entry.name == "checkpoint-100":
-            assert _extract_checkpoint_step(entry, require_valid=True) is None
-            assert _extract_checkpoint_step(entry, require_valid=False) == 100
+            assert extract_checkpoint_step(entry, require_valid=True) is None
+            assert extract_checkpoint_step(entry, require_valid=False) == 100
 
     # Directory with checkpoint-100 with trainer_state.json
     (sub_100 / "trainer_state.json").write_text("{}")
     for entry in os.scandir(str(tmp_path)):
         if entry.name == "checkpoint-100":
-            assert _extract_checkpoint_step(entry, require_valid=True) == 100
+            assert extract_checkpoint_step(entry, require_valid=True) == 100
 
 
 def test_get_latest_checkpoint(tmp_path: Any) -> None:
@@ -142,13 +148,13 @@ def test_find_latest_checkpoint(tmp_path: Any) -> None:
     fallback.mkdir()
 
     # None anywhere
-    assert _find_latest_checkpoint(str(primary), str(fallback)) is None
+    assert find_latest_checkpoint(str(primary), str(fallback)) is None
 
     # Found in fallback
     fb_ckpt = fallback / "checkpoint-200"
     fb_ckpt.mkdir()
     (fb_ckpt / "trainer_state.json").write_text("{}")
-    assert _find_latest_checkpoint(str(primary), str(fallback)) == str(fb_ckpt)
+    assert find_latest_checkpoint(str(primary), str(fallback)) == str(fb_ckpt)
 
 
 def test_create_output_directories(tmp_path: Any) -> None:
@@ -406,7 +412,7 @@ def test_execute_training_pipeline() -> None:
                 with patch("lib.engine.run_sft_training") as mock_train:
                     execute_training_pipeline(
                         config=cfg,
-                        prompt_formatter_fn=lambda x: x,
+                        prompt_formatter_fn=identity_prompt,
                         logger=logger,
                     )
                     mock_preflight.assert_called_once()
@@ -434,12 +440,13 @@ def test_patch_caching_allocator_warmup_handles_exceptions() -> None:
     with patch.object(mu, "caching_allocator_warmup", mock_warmup):
         patch_caching_allocator_warmup()
         # Calling the patched warmup should catch the RuntimeError without raising
-        mu.caching_allocator_warmup("dummy_model", {}, None)
+        modeling_utils = cast(Any, mu)
+        modeling_utils.caching_allocator_warmup(cast(Any, "dummy_model"), {}, None)
         mock_warmup.assert_called_once()
 
         # Calling again when ValueError occurs
         mock_warmup.side_effect = ValueError("Invalid dimension")
-        mu.caching_allocator_warmup("dummy_model", {}, None)
+        modeling_utils.caching_allocator_warmup(cast(Any, "dummy_model"), {}, None)
 
 
 def test_patch_caching_allocator_warmup_idempotent() -> None:
@@ -453,7 +460,7 @@ def test_patch_caching_allocator_warmup_idempotent() -> None:
 
     with patch.object(mu, "caching_allocator_warmup", mock_warmup):
         patch_caching_allocator_warmup()
-        assert mu.caching_allocator_warmup is mock_warmup
+        assert cast(Any, mu).caching_allocator_warmup is mock_warmup
 
     with patch.dict(sys.modules, {"transformers.modeling_utils": None}):
         # Should cleanly handle ImportError without crashing
@@ -535,6 +542,7 @@ def test_rematerialize_meta_adapters() -> None:
 
 def test_load_model_and_tokenizer_fix_mistral_regex_fallback(tmp_path: Any) -> None:
     """Verify AutoTokenizer fallback when fix_mistral_regex is not supported."""
+    del tmp_path
     cfg = TrainingConfig(model_path="test/model")
     logger = logging.getLogger("test_engine")
 
@@ -544,6 +552,7 @@ def test_load_model_and_tokenizer_fix_mistral_regex_fallback(tmp_path: Any) -> N
     call_count = [0]
 
     def mock_from_pretrained(*args: Any, **kwargs: Any) -> Any:
+        del args
         call_count[0] += 1
         if "fix_mistral_regex" in kwargs:
             raise TypeError("unexpected keyword argument fix_mistral_regex")
@@ -552,7 +561,7 @@ def test_load_model_and_tokenizer_fix_mistral_regex_fallback(tmp_path: Any) -> N
     with patch("transformers.AutoTokenizer.from_pretrained", side_effect=mock_from_pretrained):
         with patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=MagicMock()):
             with patch("peft.get_peft_model", return_value=MagicMock()):
-                model, tokenizer = load_model_and_tokenizer(cfg, logger=logger)
+                _, tokenizer = load_model_and_tokenizer(cfg, logger=logger)
                 assert tokenizer is mock_tok
                 assert call_count[0] == 2
 
@@ -560,9 +569,34 @@ def test_load_model_and_tokenizer_fix_mistral_regex_fallback(tmp_path: Any) -> N
 def test_build_training_arguments_fallback() -> None:
     """Verify build_training_arguments falls back to TrainingArguments if SFTConfig fails."""
     cfg = TrainingConfig(model_path="test/model")
-    with patch.dict(sys.modules, {"trl": None}):
+    with patch.dict(sys.modules, {"trl.trainer.sft_config": None}):
         args = build_training_arguments(cfg, checkpoint_dir="test_ckpt", report_to=[])
         assert args.per_device_train_batch_size == cfg.batch_size
+
+
+def test_invalid_lora_bias_fails_before_training() -> None:
+    cfg = TrainingConfig(model_path="test/model", lora_bias="invalid")
+    tokenizer = MagicMock(pad_token="<pad>")
+    model = MagicMock()
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer),
+        patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=model),
+        pytest.raises(ValueError, match="Invalid LoRA bias"),
+    ):
+        load_model_and_tokenizer(cfg)
+
+
+def test_resolve_device_map_handles_mps_without_cache_api() -> None:
+    cfg = TrainingConfig(model_path="test/model")
+    mps_backend = MagicMock()
+    mps_backend.is_available.return_value = True
+    with (
+        patch("lib.engine.sys.platform", "darwin"),
+        patch.object(torch.backends, "mps", mps_backend),
+        patch.object(torch, "mps", object()),
+    ):
+        assert resolve_device_map(cfg) == {"": "mps"}
 
 
 def test_run_sft_training_callable_trainer(tmp_path: Any) -> None:
@@ -579,6 +613,7 @@ def test_run_sft_training_callable_trainer(tmp_path: Any) -> None:
     mock_trainer_instance.train.return_value = MagicMock(spec=[])
 
     def mock_trainer_factory(*args: Any, **kwargs: Any) -> Any:
+        del args
         assert "processing_class" in kwargs or "tokenizer" in kwargs
         return mock_trainer_instance
 
@@ -594,18 +629,18 @@ def test_get_default_target_device() -> None:
     mock_mps = MagicMock()
     mock_mps.is_available.return_value = True
     with patch.object(torch.backends, "mps", mock_mps, create=True):
-        assert _get_default_target_device() == "mps"
+        assert get_default_target_device() == "mps"
 
     # 2. CUDA available (when MPS is not available)
     mock_mps.is_available.return_value = False
     with patch.object(torch.backends, "mps", mock_mps, create=True):
         with patch("torch.cuda.is_available", return_value=True):
-            assert _get_default_target_device() == "cuda"
+            assert get_default_target_device() == "cuda"
 
     # 3. CPU fallback (neither MPS nor CUDA available)
     with patch.object(torch.backends, "mps", mock_mps, create=True):
         with patch("torch.cuda.is_available", return_value=False):
-            assert _get_default_target_device() == "cpu"
+            assert get_default_target_device() == "cpu"
 
 
 def test_cleanup_unsloth_patches_edge_cases() -> None:
@@ -631,10 +666,13 @@ def test_cleanup_unsloth_patches_edge_cases() -> None:
     class DummyCuda:
         _unsloth_mlx_cuda_compat_api = True
 
+        def device_count(self) -> int:
+            return 0
+
     dummy_cuda = DummyCuda()
     with patch.object(torch, "cuda", dummy_cuda):
         cleanup_unsloth_patches()
-        assert dummy_cuda._unsloth_mlx_cuda_compat_api is False
+        assert cast(Any, dummy_cuda)._unsloth_mlx_cuda_compat_api is False
         assert dummy_cuda.device_count() == 0
 
 
@@ -676,6 +714,7 @@ def test_run_sft_training_legacy_init_params(tmp_path: Any) -> None:
     captured_kwargs: dict[str, Any] = {}
 
     def mock_trainer_init(*args: Any, **kwargs: Any) -> Any:
+        del args
         captured_kwargs.update(kwargs)
         return mock_trainer
 
@@ -742,7 +781,7 @@ def test_find_latest_checkpoint_ignores_invalid_entries(tmp_path: Any) -> None:
     valid_ckpt.mkdir()
     (valid_ckpt / "trainer_state.json").write_text("{}")
 
-    latest = _find_latest_checkpoint(str(tmp_path))
+    latest = find_latest_checkpoint(str(tmp_path))
     assert latest == str(valid_ckpt)
 
 
@@ -753,5 +792,5 @@ def test_execute_training_pipeline_preflight_success() -> None:
         with patch("lib.engine.load_model_and_tokenizer", return_value=("m", "t")):
             with patch("lib.engine.load_and_prepare_dataset", return_value="d"):
                 with patch("lib.engine.run_sft_training") as mock_train:
-                    execute_training_pipeline(cfg, prompt_formatter_fn=lambda x: x)
+                    execute_training_pipeline(cfg, prompt_formatter_fn=identity_prompt)
                     mock_train.assert_called_once()

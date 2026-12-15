@@ -103,7 +103,7 @@ def test_apply_hardware_profile_not_found(caplog: Any) -> None:
 def test_apply_hardware_profile_success(caplog: Any) -> None:
     """Verify applying a valid hardware profile updates direct keys and flags."""
     cfg = TrainingConfig(model_path="test/model")
-    profiles = {
+    profiles: dict[str, dict[str, Any]] = {
         "vram_low": {
             "description": "Low VRAM profile",
             "batch_size": 2,

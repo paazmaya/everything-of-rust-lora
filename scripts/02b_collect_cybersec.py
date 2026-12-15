@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import tarfile
+import tomllib
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -57,8 +58,11 @@ def get_http_headers() -> dict[str, str]:
                 logger.debug(
                     "Provided GITHUB_TOKEN unauthorized; proceeding with unauthenticated requests."
                 )
-        except Exception:
-            pass
+        except requests.RequestException as exc:
+            logger.debug(
+                "Could not validate GITHUB_TOKEN; proceeding without authentication: %s",
+                exc,
+            )
     return headers
 
 
@@ -73,16 +77,14 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
         fm_text = block_match.group(1)
         body = block_match.group(2)
         try:
-            import tomllib  # Python 3.11+
-
             meta: dict[str, Any] = tomllib.loads(fm_text)
             return meta, body.strip()
-        except Exception:
+        except tomllib.TOMLDecodeError:
             try:
                 loaded = yaml.safe_load(fm_text)
                 meta = loaded if is_record(loaded) else {}
                 return meta, body.strip()
-            except Exception:
+            except yaml.YAMLError:
                 return {}, body.strip()
 
     return {}, content.strip()
@@ -491,7 +493,8 @@ class CybersecCollector:
                 continue
             try:
                 loaded = yaml.safe_load(f.read().decode("utf-8"))
-            except Exception:
+            except (UnicodeDecodeError, yaml.YAMLError):
+                logger.debug("Skipping invalid YAML entry in %s", member.name)
                 continue
 
             if not is_record(loaded):

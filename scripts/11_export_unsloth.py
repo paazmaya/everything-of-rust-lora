@@ -222,20 +222,25 @@ FAMILY_GENERATION_CONFIGS: dict[str, dict[str, Any]] = {
     },
 }
 
+
 def get_cutoff_date() -> str:
     """Read knowledge cutoff date from config/cybersec.yaml."""
     cfg_file = Path(__file__).parent.parent / "config" / "cybersec.yaml"
     if not cfg_file.exists():
-        return "2026-10-11"
-    try:
-        with open(cfg_file, encoding="utf-8") as f:
-            cfg = cast(dict[str, Any], yaml.safe_load(f) or {})
-        raw_meta = cfg.get("metadata")
-        meta = cast(dict[str, Any], raw_meta if isinstance(raw_meta, dict) else {})
-        cutoff_val = meta.get("cutoff_date", "2026-10-11")
-        return str(cutoff_val)
-    except Exception:
-        return "2026-10-11"
+        raise FileNotFoundError(f"Missing required configuration file: {cfg_file}")
+    with cfg_file.open(encoding="utf-8") as stream:
+        raw_cfg: object = yaml.safe_load(stream) or {}
+    if not isinstance(raw_cfg, dict):
+        raise ValueError(f"Expected a mapping at the root of {cfg_file}")
+    cfg = cast(dict[str, Any], raw_cfg)
+    raw_metadata = cfg.get("metadata")
+    if not isinstance(raw_metadata, dict):
+        raise ValueError(f"metadata not found in {cfg_file}")
+    metadata = cast(dict[str, Any], raw_metadata)
+    cutoff = metadata.get("cutoff_date")
+    if not cutoff:
+        raise ValueError(f"cutoff_date not found in {cfg_file} under metadata.cutoff_date")
+    return str(cutoff)
 
 
 def detect_family(model_hint: str) -> str:
@@ -263,9 +268,10 @@ def create_unsloth_model_card(
     family: str,
     is_adapter: bool = False,
     quant_method: str | None = None,
+    cutoff_date: str | None = None,
 ) -> None:
     """Write an Unsloth Studio compatible README.md model card with architecture-specific runtime guidance."""
-    cutoff_date = get_cutoff_date()
+    cutoff_date = cutoff_date or get_cutoff_date()
     quant_str = f" ({quant_method})" if quant_method else ""
     artifact_kind = "LoRA Adapter" if is_adapter else f"Merged Model{quant_str}"
 
@@ -427,8 +433,10 @@ def export_adapter_package(
     base_model: str,
     output_dir: Path,
     family: str,
+    cutoff_date: str | None = None,
 ) -> None:
     """Package standalone LoRA with tokenizer and Unsloth Studio metadata."""
+    cutoff_date = cutoff_date or get_cutoff_date()
     output_dir.mkdir(parents=True, exist_ok=True)
     src_dir = Path(model_path)
 
@@ -456,6 +464,7 @@ def export_adapter_package(
         base_model=base_model,
         family=family,
         is_adapter=True,
+        cutoff_date=cutoff_date,
     )
     logger.info(f"Standalone adapter package ready for Unsloth Studio at: {output_dir}")
 
@@ -468,9 +477,11 @@ def export_merged_hf(
     save_dtype: str = "bfloat16",
     max_seq_length: int = 4096,
     trust_remote_code: bool = True,
+    cutoff_date: str | None = None,
 ) -> None:
     """Merge LoRA into base model and save in full Hugging Face format."""
     del max_seq_length
+    cutoff_date = cutoff_date or get_cutoff_date()
     merge_lora_to_hf(
         Path(model_path),
         base_model,
@@ -487,6 +498,7 @@ def export_merged_hf(
         base_model=base_model,
         family=family,
         is_adapter=False,
+        cutoff_date=cutoff_date,
     )
     logger.info(f"Merged Hugging Face model ready for Unsloth Studio at: {output_dir}")
 
@@ -503,8 +515,10 @@ def export_gguf_unsloth(
     llama_cpp_dir: Path = DEFAULT_LLAMA_CPP_DIR,
     quantizer_path: Path | None = None,
     smoke_test: bool = False,
+    cutoff_date: str | None = None,
 ) -> None:
     """Merge LoRA and export through the architecture-neutral llama.cpp path."""
+    cutoff_date = cutoff_date or get_cutoff_date()
     output_dir.mkdir(parents=True, exist_ok=True)
     quant_lower = quant.lower()
 
@@ -545,7 +559,7 @@ def export_gguf_unsloth(
     system_prompt = (
         "You are an expert Rust programmer and cybersecurity engineer specializing in systems "
         "programming, async Rust, ESP32 embedded development, RustSec vulnerability analysis, "
-        f"and living-off-the-land security. Knowledge cutoff: {get_cutoff_date()}."
+        f"and living-off-the-land security. Knowledge cutoff: {cutoff_date}."
     )
     modelfile_path = output_dir / "Modelfile"
     from_path = (
@@ -554,9 +568,7 @@ def export_gguf_unsloth(
         else final_file.resolve().as_posix()
     )
     modelfile_path.write_text(
-        f"FROM {from_path}\n"
-        "PARAMETER num_ctx 32768\n"
-        f'SYSTEM """{system_prompt}"""\n',
+        f'FROM {from_path}\nPARAMETER num_ctx 32768\nSYSTEM """{system_prompt}"""\n',
         encoding="utf-8",
     )
 
@@ -567,6 +579,7 @@ def export_gguf_unsloth(
         family=family,
         is_adapter=False,
         quant_method=quant,
+        cutoff_date=cutoff_date,
     )
     logger.info(f"GGUF export complete at: {output_dir}")
 
@@ -607,12 +620,14 @@ def execute_export(
     args: argparse.Namespace, base_model: str, output_dir: Path, family: str
 ) -> None:
     """Dispatch export operation based on selected mode."""
+    cutoff_date = get_cutoff_date()
     if args.mode == "adapter":
         export_adapter_package(
             model_path=args.model,
             base_model=base_model,
             output_dir=output_dir,
             family=family,
+            cutoff_date=cutoff_date,
         )
     elif args.mode == "merged-hf":
         export_merged_hf(
@@ -623,6 +638,7 @@ def execute_export(
             save_dtype=args.save_dtype,
             max_seq_length=args.max_seq_length,
             trust_remote_code=args.trust_remote_code,
+            cutoff_date=cutoff_date,
         )
     elif args.mode == "gguf":
         export_gguf_unsloth(
@@ -637,6 +653,7 @@ def execute_export(
             llama_cpp_dir=Path(args.llama_cpp_dir),
             quantizer_path=Path(args.quantizer_path) if args.quantizer_path else None,
             smoke_test=args.smoke_test,
+            cutoff_date=cutoff_date,
         )
 
 

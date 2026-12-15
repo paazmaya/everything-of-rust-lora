@@ -205,6 +205,7 @@ def export_to_ollama(
             "LoRA merge requires a full-precision Hugging Face base model, not a GGUF file."
         )
 
+    cutoff_date = get_cutoff_date()
     family = detect_family(effective_base or model_path or model_name)
     print(f"Detected model architecture family: {family}")
 
@@ -230,8 +231,6 @@ def export_to_ollama(
         if final_file.resolve().parent == gguf_dir.resolve()
         else final_file.resolve().as_posix()
     )
-
-    cutoff_date = get_cutoff_date()
 
     system_prompt = (
         f"You are an expert Rust programmer and cybersecurity engineer specializing in systems programming, "
@@ -285,7 +284,9 @@ if __name__ == "__main__":
         default="q4_k_m",
         help="Quantization method (default: q4_k_m = Q4_K_M, 4-bit K_M)",
     )
-    parser.add_argument("--output-dir", default="", help="Destination directory for the GGUF bundle")
+    parser.add_argument(
+        "--output-dir", default="", help="Destination directory for the GGUF bundle"
+    )
     parser.add_argument("--output-file", default="", help="Final GGUF filename")
     parser.add_argument(
         "--llama-cpp-dir",

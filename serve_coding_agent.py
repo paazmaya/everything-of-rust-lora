@@ -39,12 +39,19 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Generator, Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Protocol, cast
 
 import torch
+from jinja2 import TemplateError
 from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    PreTrainedTokenizerBase,
+    TextIteratorStreamer,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,6 +65,89 @@ DEFAULT_LORA_MODEL = "models/k2_horizon_rust_lora"
 SERVED_MODEL_NAME = "k2-horizon-3.7b-rust-lora"
 CHUNK_OBJECT_TYPE = "chat.completion.chunk"
 CONTENT_TYPE_JSON = "application/json"
+
+
+class Tokenizer(Protocol):
+    pad_token: str | None
+    eos_token: str | None
+    pad_token_id: int | None
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None,
+        tokenize: bool,
+        add_generation_prompt: bool,
+    ) -> str: ...
+
+    def __call__(self, text: str, *, return_tensors: str) -> Any: ...
+
+    def decode(self, token_ids: Any, *, skip_special_tokens: bool) -> str: ...
+
+
+class GenerativeModel(Protocol):
+    @property
+    def device(self) -> torch.device: ...
+
+    def to(self, device: str | torch.device) -> Any: ...
+
+    def eval(self) -> Any: ...
+
+    def generate(self, **kwargs: Any) -> torch.Tensor: ...
+
+
+def parse_object_list(value: object, field: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list of objects")
+    parsed: list[dict[str, Any]] = []
+    for raw_item in cast(list[object], value):
+        if not isinstance(raw_item, dict):
+            raise ValueError(f"{field} must be a list of objects")
+        parsed.append(cast(dict[str, Any], raw_item))
+    return parsed
+
+
+def parse_chat_request(
+    body: bytes,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]] | None,
+    float,
+    float,
+    int,
+    bool,
+]:
+    payload: object = json.loads(body)
+    if not isinstance(payload, dict):
+        raise ValueError("request body must be a JSON object")
+    data = cast(dict[str, Any], payload)
+
+    typed_messages = parse_object_list(data.get("messages", []), "messages")
+    raw_tools: object = data.get("tools")
+    typed_tools = None if raw_tools is None else parse_object_list(raw_tools, "tools")
+
+    raw_temperature: Any = data.get("temperature")
+    raw_top_p: Any = data.get("top_p")
+    raw_max_tokens: Any = data.get("max_tokens")
+    temperature = float(raw_temperature if raw_temperature is not None else 0.2)
+    top_p = float(raw_top_p if raw_top_p is not None else 0.95)
+    max_tokens = int(raw_max_tokens if raw_max_tokens is not None else 4096)
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be positive")
+
+    stream = data.get("stream", False)
+    if not isinstance(stream, bool):
+        raise ValueError("stream must be a boolean")
+    return (
+        typed_messages,
+        typed_tools,
+        temperature,
+        top_p,
+        max_tokens,
+        stream,
+    )
+
 
 # ============================================================================
 # Model & Inference Engine
@@ -84,9 +174,13 @@ class K2HorizonEngine:
         self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
         logger.info(f"Loading tokenizer from {base_model_path}...")
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            base_model_path,
-            trust_remote_code=trust_remote_code,
+        tokenizer_factory: Any = AutoTokenizer
+        self.tokenizer = cast(
+            Tokenizer,
+            tokenizer_factory.from_pretrained(
+                base_model_path,
+                trust_remote_code=trust_remote_code,
+            ),
         )
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
@@ -110,14 +204,25 @@ class K2HorizonEngine:
             )
 
         logger.info(f"Loading base model {base_model_path}...")
-        self.model = AutoModelForCausalLM.from_pretrained(base_model_path, **model_kwargs)
+        model_factory: Any = AutoModelForCausalLM
+        self.model = cast(
+            GenerativeModel,
+            model_factory.from_pretrained(
+                base_model_path,
+                **model_kwargs,
+            ),
+        )
 
         if lora_path and os.path.exists(lora_path):
             logger.info(f"Attaching LoRA adapter from {lora_path}...")
-            self.model = PeftModel.from_pretrained(
-                self.model,
-                lora_path,
-                is_trainable=False,
+            peft_factory: Any = PeftModel
+            self.model = cast(
+                GenerativeModel,
+                peft_factory.from_pretrained(
+                    self.model,
+                    lora_path,
+                    is_trainable=False,
+                ),
             )
             logger.info("LoRA adapter attached successfully.")
         else:
@@ -192,8 +297,8 @@ class K2HorizonEngine:
                 tokenize=False,
                 add_generation_prompt=True,
             )
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TemplateError, TypeError, ValueError) as exc:
+            logger.debug("Falling back to the built-in K2 prompt template: %s", exc)
 
         system_msg = ""
         user_messages: list[dict[str, Any]] = []
@@ -244,22 +349,26 @@ class K2HorizonEngine:
             for c in calls:
                 c = c.strip()
                 try:
-                    call_json = json.loads(c)
-                    name = call_json.get("name")
-                    args = call_json.get("arguments", {})
+                    parsed: object = json.loads(c)
+                    if not isinstance(parsed, dict):
+                        raise TypeError("tool call must decode to an object")
+                    tool_call = cast(dict[str, object], parsed)
+                    name = tool_call.get("name")
+                    args = tool_call.get("arguments", {})
                     args_str = json.dumps(args) if isinstance(args, dict) else str(args)
-                    tool_calls.append(
-                        {
-                            "id": f"call_{uuid.uuid4().hex[:8]}",
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": args_str,
-                            },
-                        }
-                    )
-                except Exception as err:
-                    logger.warning(f"Failed to parse tool call '{c}': {err}")
+                except (json.JSONDecodeError, TypeError) as err:
+                    logger.warning("Failed to parse tool call %r: %s", c, err)
+                    continue
+                tool_calls.append(
+                    {
+                        "id": f"call_{uuid.uuid4().hex[:8]}",
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args_str,
+                        },
+                    }
+                )
 
         # Clean trailing and stop tokens
         for stop_token in ["<|ifm|im_end|>", "<|ifm|endoftext|>"]:
@@ -277,7 +386,7 @@ class K2HorizonEngine:
     ) -> dict[str, Any]:
         """Generate full completion non-streaming."""
         prompt = self.format_prompt(messages, tools)
-        inputs = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
+        inputs: Any = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
         inputs.pop("token_type_ids", None)
 
         with torch.no_grad():
@@ -329,19 +438,19 @@ class K2HorizonEngine:
         temperature: float = 0.2,
         top_p: float = 0.95,
         max_tokens: int = 4096,
-    ):
+    ) -> Generator[dict[str, Any]]:
         """Yield Server-Sent Events (SSE) for streaming chat completions."""
         prompt = self.format_prompt(messages, tools)
-        inputs = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
+        inputs: Any = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
         inputs.pop("token_type_ids", None)
 
         streamer = TextIteratorStreamer(
-            self.tokenizer,
+            cast(PreTrainedTokenizerBase, cast(Any, self.tokenizer)),
             skip_prompt=True,
             skip_special_tokens=False,
         )
 
-        gen_kwargs = {
+        gen_kwargs: dict[str, Any] = {
             **inputs,
             "streamer": streamer,
             "max_new_tokens": max_tokens,
@@ -367,7 +476,7 @@ class K2HorizonEngine:
         }
 
         full_raw: list[str] = []
-        for text in streamer:
+        for text in cast(Iterable[str], streamer):
             full_raw.append(text)
             # Filter stop tokens from chunk
             clean_text = text.replace("<|ifm|im_end|>", "").replace("<|ifm|endoftext|>", "")
@@ -424,7 +533,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             self._set_cors_headers()
             self.send_header("Content-Type", CONTENT_TYPE_JSON)
             self.end_headers()
-            response = {
+            response: dict[str, Any] = {
                 "object": "list",
                 "data": [
                     {
@@ -460,25 +569,25 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length)
-
         try:
-            payload = json.loads(body)
-        except json.JSONDecodeError:
+            content_length = int(self.headers.get("Content-Length", 0))
+            if content_length < 0:
+                raise ValueError("Content-Length cannot be negative")
+            body = self.rfile.read(content_length)
+            messages, tools, temperature, top_p, max_tokens, stream = parse_chat_request(body)
+        except (
+            json.JSONDecodeError,
+            TypeError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as exc:
+            logger.debug("Rejected invalid chat request: %s", exc)
             self.send_response(400)
             self._set_cors_headers()
             self.send_header("Content-Type", CONTENT_TYPE_JSON)
             self.end_headers()
-            self.wfile.write(b'{"error": "Invalid JSON"}')
+            self.wfile.write(b'{"error": "Invalid request"}')
             return
-
-        messages = payload.get("messages", [])
-        tools = payload.get("tools")
-        temperature = float(payload.get("temperature", 0.2))
-        top_p = float(payload.get("top_p", 0.95))
-        max_tokens = int(payload.get("max_tokens", 4096))
-        stream = bool(payload.get("stream", False))
 
         if stream:
             self.send_response(200)
@@ -577,7 +686,7 @@ def main():
     # One-shot test mode
     if args.test:
         logger.info(f"Running test prompt: '{args.test}'")
-        messages = [{"role": "user", "content": args.test}]
+        messages: list[dict[str, Any]] = [{"role": "user", "content": args.test}]
         result = engine.generate(messages)
         print("\n" + "=" * 60)
         print("AGENT RESPONSE:")

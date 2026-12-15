@@ -52,7 +52,9 @@ def check_gpu_memory(min_vram_gb: float = 12.0, logger: logging.Logger | None = 
     if not torch.cuda.is_available():
         return False
 
-    total_memory = torch.cuda.get_device_properties(0).total_memory / 1e9
+    cuda: Any = torch.cuda
+    properties = cuda.get_device_properties(0)
+    total_memory = float(properties.total_memory) / 1e9
     log.info(f"GPU VRAM: {total_memory:.1f} GB")
 
     if total_memory < min_vram_gb:
@@ -83,8 +85,8 @@ def check_system_memory(min_ram_gb: float = 12.0, logger: logging.Logger | None 
             )
             return False
         return True
-    except Exception:
-        log.info("Could not determine system unified memory capacity.")
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        log.info("Could not determine system unified memory capacity: %s", exc)
         return True
 
 

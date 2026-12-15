@@ -1,19 +1,22 @@
 """Derive short exercises only from explicit Rust documentation evidence."""
 
 import re
-from typing import Any
+from typing import Any, cast
 
 
 def extract_micro_qa_pairs(chunk: dict[str, Any]) -> list[dict[str, str]]:
-    meta = chunk.get("metadata")
-    if not isinstance(meta, dict) or meta.get("section") != "Stabilized APIs":
+    raw_meta = chunk.get("metadata")
+    if not isinstance(raw_meta, dict):
         return []
-    version = str(chunk.get("version") or meta.get("version"))
+    metadata = cast(dict[str, Any], raw_meta)
+    if metadata.get("section") != "Stabilized APIs":
+        return []
+    version = str(chunk.get("version") or metadata.get("version"))
     release = re.fullmatch(r"1\.([1-9]\d*)(?:\.0)?", version)
     if not release or chunk.get("source_type") not in {"official_releases", "rustc_releases"}:
         return []
     minor = int(release[1])
-    pairs = []
+    pairs: list[dict[str, str]] = []
     # Do not infer stabilization from general release bullets or const promotions.
     names = re.findall(
         r"^[-*] \[`([\w]+(?:::\w+)*)`\]\(https://doc\.rust-lang\.org/[^)\s]+\)[.]?[ \t]*$",

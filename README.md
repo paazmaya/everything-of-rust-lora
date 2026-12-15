@@ -28,11 +28,8 @@ This project contains the complete pipeline to train a specialized LoRA adapter 
 uv venv
 source .venv/bin/activate
 
-# Install all dependencies from pyproject.toml
-uv sync
-
-# Optional: Install dev dependencies (ruff for formatting)
-uv pip install -e ".[dev]"
+# Install project and development dependencies from pyproject.toml
+uv sync --group dev
 
 # Install Ollama
 curl -fsSL https://ollama.com/install.sh | sh

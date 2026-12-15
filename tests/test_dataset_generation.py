@@ -3,14 +3,16 @@
 import copy
 import importlib
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-generator = importlib.import_module("scripts.08_create_dataset")
+generator: Any = importlib.import_module("scripts.08_create_dataset")
 
 
 def test_release_evidence_and_msrv():
-    chunk = {
+    chunk: dict[str, Any] = {
         "source_type": "official_releases",
         "version": "1.70.0",
         "metadata": {"section": "Stabilized APIs"},
@@ -39,7 +41,7 @@ def test_coding_sample_and_prompt_conflicts():
     assert "println!" in row["output"] and "println!" not in row["instruction"]
     assert not generator.coding_example({**chunk, "source_type": "blog"})
     a = sample("a", "first")
-    b = {**a, "_group": "b", "output": "second"}
+    b: dict[str, Any] = {**a, "_group": "b", "output": "second"}
     assert len(generator.connected_groups([a, b])) == 1
     assert generator.sample_counts([a, a, b])["general"] == {
         "unique": 2,
@@ -49,7 +51,12 @@ def test_coding_sample_and_prompt_conflicts():
     }
 
 
-def sample(group, output, category="general", **extra):
+def sample(
+    group: str,
+    output: str,
+    category: str = "general",
+    **extra: Any,
+) -> dict[str, Any]:
     return {
         "instruction": f"Explain {group}",
         "input": "",
@@ -76,7 +83,7 @@ def test_source_group_uses_document_version_not_fragment():
 
 
 def test_connected_duplicate_groups_and_calibration():
-    rows = [sample(f"doc{i}", f"Answer {i}") for i in range(200)]
+    rows: list[dict[str, Any]] = [sample(f"doc{i}", f"Answer {i}") for i in range(200)]
     rows += [
         sample("doc0", "Micro QA derivative", "version"),
         sample("alias", " answer 0 "),
@@ -108,17 +115,17 @@ def test_unsafe_and_unsplittable_data_fails():
 
 def test_training_boost_preserves_unique_examples():
     generator.RNG.seed(3407)
-    general = [sample(str(i), str(i)) for i in range(100)]
-    versions = [sample("v", "Version", "version")]
-    cyber = [sample("c", "Cyber", "cybersec")]
+    general: list[dict[str, Any]] = [sample(str(i), str(i)) for i in range(100)]
+    versions: list[dict[str, Any]] = [sample("v", "Version", "version")]
+    cyber: list[dict[str, Any]] = [sample("c", "Cyber", "cybersec")]
     boosted_v, boosted_c = generator._stratify_and_mix(general, versions, cyber)
     assert versions[0] in boosted_v and len(boosted_v) > len(versions)
     assert cyber[0] in boosted_c and len(boosted_c) > len(cyber)
 
 
-def test_regeneration_determinism_schema_and_snapshots(tmp_path):
+def test_regeneration_determinism_schema_and_snapshots(tmp_path: Path) -> None:
     source = tmp_path / "chunks.jsonl"
-    chunks = [
+    chunks: list[dict[str, Any]] = [
         {
             "content": f"Unique documentation {i}: " + "some relevant Rust details " * 5,
             "source_type": "official_docs",

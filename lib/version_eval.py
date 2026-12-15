@@ -15,7 +15,7 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .coding_eval import IMAGE, TESTS, check_rust
 from .config import DEFAULT_BENCHMARK_FILE
@@ -51,7 +51,8 @@ def score_response(response: str, expected_keywords: list[str]) -> tuple[float, 
 
 
 def version_checks(text: str, item: dict[str, Any]) -> tuple[list[str], list[str]]:
-    contradictions, review = [], []
+    contradictions: list[str] = []
+    review: list[str] = []
     expected_version = item.get("answer_version")
     versions = VERSION_RE.findall(text)
     mentioned_versions = {f"{minor}.{patch or '0'}" for minor, patch in versions}
@@ -78,7 +79,8 @@ def version_checks(text: str, item: dict[str, Any]) -> tuple[list[str], list[str
 
 
 def decision_checks(text: str, decision: str | None) -> tuple[bool, list[str], list[str]]:
-    contradictions, review = [], []
+    contradictions: list[str] = []
+    review: list[str] = []
     decision_match = re.match(r"^(?:answer:\s*)?(yes|no)\b", text)
     decision_correct = decision_match is not None and decision_match[1] == decision
     if decision:
@@ -94,7 +96,7 @@ def decision_checks(text: str, decision: str | None) -> tuple[bool, list[str], l
 
 
 def review_checks(text: str, item: dict[str, Any]) -> list[str]:
-    review = []
+    review: list[str] = []
     if re.search(r"\b(?:not sure|do not know|don't know|maybe|perhaps|might be)\b", text):
         review.append("uncertain_answer")
     # Conservative flags: do not silently certify a negated required fact or a
@@ -157,18 +159,21 @@ def validate_facts(item: dict[str, Any]) -> None:
         not facts and not (item["type"] == "msrv_check" and item.get("decision"))
     ):
         raise ValueError(f"{item['id']}: nonempty facts or a compatibility decision required")
-    fact_ids = []
-    for fact in facts:
-        if not isinstance(fact, dict) or not isinstance(fact.get("id"), str) or not fact["id"]:
+    fact_ids: list[str] = []
+    for raw_fact in cast(list[object], facts):
+        if not isinstance(raw_fact, dict):
+            raise ValueError(f"{item['id']}: invalid fact")
+        fact = cast(dict[str, object], raw_fact)
+        fact_id = fact.get("id")
+        if not isinstance(fact_id, str) or not fact_id:
             raise ValueError(f"{item['id']}: invalid fact")
         aliases = fact.get("any_of")
-        if (
-            not isinstance(aliases, list)
-            or not aliases
-            or not all(isinstance(alias, str) and alias.strip() for alias in aliases)
-        ):
+        if not isinstance(aliases, list) or not aliases:
             raise ValueError(f"{item['id']}: nonempty aliases required")
-        fact_ids.append(fact["id"])
+        for raw_alias in cast(list[object], aliases):
+            if not isinstance(raw_alias, str) or not raw_alias.strip():
+                raise ValueError(f"{item['id']}: nonempty aliases required")
+        fact_ids.append(fact_id)
     if len(set(fact_ids)) != len(fact_ids):
         raise ValueError(f"{item['id']}: duplicate fact IDs")
 
@@ -218,14 +223,15 @@ def validate_optional_fields(item: dict[str, Any]) -> None:
 def load_benchmark(
     path: Path = BENCHMARK_FILE, version: int = RUBRIC_VERSION
 ) -> list[dict[str, Any]]:
-    items = []
+    items: list[dict[str, Any]] = []
     seen: set[str] = set()
     for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
-        item = json.loads(line)
-        if not isinstance(item, dict):
+        raw_item: object = json.loads(line)
+        if not isinstance(raw_item, dict):
             raise ValueError(f"{path}:{line_no}: expected an object")
+        item = cast(dict[str, Any], raw_item)
         for field in ("id", "question", "reference_answer"):
             if not isinstance(item.get(field), str) or not item[field].strip():
                 raise ValueError(f"{path}:{line_no}: invalid {field}")
@@ -276,9 +282,12 @@ def saved_rows_by_id(saved: dict[str, Any]) -> dict[str, dict[str, Any]]:
     rows = saved.get("results")
     if not isinstance(rows, list) or not rows:
         raise ValueError("Saved report must contain nonempty results")
-    by_id = {}
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+    by_id: dict[str, dict[str, Any]] = {}
+    for raw_row in cast(list[object], rows):
+        if not isinstance(raw_row, dict):
+            raise ValueError("Saved result requires an ID")
+        row = cast(dict[str, Any], raw_row)
+        if not isinstance(row.get("id"), str):
             raise ValueError("Saved result requires an ID")
         if row["id"] in by_id:
             raise ValueError(f"Duplicate saved ID: {row['id']}")
@@ -292,10 +301,10 @@ def rescore(saved: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str
     by_id = saved_rows_by_id(saved)
     if set(by_id) != {item["id"] for item in items}:
         raise ValueError("Saved report and benchmark ID sets differ")
-    results = []
+    results: list[dict[str, Any]] = []
     for item in items:
         old = by_id[item["id"]]
-        result = {
+        result: dict[str, Any] = {
             "id": item["id"],
             "type": item["type"],
             "question": item["question"],
@@ -310,7 +319,7 @@ def rescore(saved: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str
             result.update(score_item(old["response"], item))
             result["status"] = "rescored"
             if old.get("finish_reason") == "length":
-                result["review_reasons"].append("output_token_limit")
+                cast(list[str], result["review_reasons"]).append("output_token_limit")
                 result["rubric_pass"] = False
         for field in ("generated_tokens", "finish_reason"):
             if field in old:
@@ -416,17 +425,20 @@ def evaluate_model(
         kwargs["device_map"] = {"": 0}
     else:
         kwargs.update(dtype=torch.bfloat16 if use_cuda else torch.float32, device_map=device)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    tokenizer_factory: Any = AutoTokenizer
+    tokenizer: Any = tokenizer_factory.from_pretrained(model_path, trust_remote_code=True)
     tokenizer.padding_side = "left"
     if tokenizer.eos_token_id is None:
         raise ValueError("Tokenizer requires an EOS token")
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-    model = AutoModelForCausalLM.from_pretrained(model_path, **kwargs)
+    model_factory: Any = AutoModelForCausalLM
+    model: Any = model_factory.from_pretrained(model_path, **kwargs)
     if adapter_path:
         from peft import PeftModel
 
-        model = PeftModel.from_pretrained(model, adapter_path)
+        peft_factory: Any = PeftModel
+        model = peft_factory.from_pretrained(model, adapter_path)
     model.eval()
 
     def report(path: str | None) -> dict[str, Any]:
@@ -525,7 +537,7 @@ def generate_rows(
 ) -> list[dict[str, Any]]:
     import torch
 
-    results = []
+    results: list[dict[str, Any]] = []
     for start in range(0, len(items), batch_size):
         batch = items[start : start + batch_size]
         inputs = tokenizer(
@@ -547,7 +559,7 @@ def generate_rows(
             completion = decode_completion(
                 tokenizer, tokens[offset], inputs["input_ids"].shape[1], max_new_tokens
             )
-            result = {
+            result: dict[str, Any] = {
                 "id": item["id"],
                 "type": item["type"],
                 "question": item["question"],
@@ -557,7 +569,7 @@ def generate_rows(
                 **score_item(completion["response"], item),
             }
             if completion["finish_reason"] == "length":
-                result["review_reasons"].append("output_token_limit")
+                cast(list[str], result["review_reasons"]).append("output_token_limit")
                 result["rubric_pass"] = False
             results.append(result)
     return results
@@ -599,7 +611,7 @@ def compare_reports(base: dict[str, Any], adapter: dict[str, Any]) -> dict[str, 
     ):
         raise ValueError("Comparison requires identical complete, unique ID sets")
     paired = {r["id"]: r for r in right}
-    changes = []
+    changes: list[dict[str, Any]] = []
     by_category: dict[str, Counter[str]] = {}
     for row in left:
         other = paired[row["id"]]
@@ -626,12 +638,13 @@ def compare_reports(base: dict[str, Any], adapter: dict[str, Any]) -> dict[str, 
                 else None,
             }
         )
+    totals = sum(by_category.values(), Counter[str]())
     return {
         "base": summarize(left),
         "adapter": summarize(right),
         "paired_changes": changes,
         "by_category": by_category,
-        "totals": sum(by_category.values(), Counter()),
+        "totals": totals,
     }
 
 
@@ -766,7 +779,7 @@ def main() -> None:
         raise FileExistsError(f"Refusing to overwrite report: {args.output_file}")
     if args.rescore_file:
         saved = json.loads(args.rescore_file.read_text(encoding="utf-8"))
-        payload = {
+        payload: dict[str, Any] = {
             "source_report": str(args.rescore_file),
             "source_sha256": hashlib.sha256(args.rescore_file.read_bytes()).hexdigest(),
             "model_path": saved.get("model_path"),

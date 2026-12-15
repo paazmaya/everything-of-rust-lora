@@ -23,7 +23,12 @@ def page_title(main: Tag, fallback: str) -> str:
 def _language(pre: Tag) -> str:
     for tag in (pre.find("code"), pre):
         if tag:
-            for cls in tag.get("class", []):
+            classes = tag.get("class")
+            if isinstance(classes, str):
+                classes = [classes]
+            elif not isinstance(classes, list):
+                continue
+            for cls in classes:
                 if cls.startswith(("language-", "lang-")):
                     return cls.split("-", 1)[1].split(",")[0]
                 if cls in ("rust", "rust-example-rendered", "playground"):

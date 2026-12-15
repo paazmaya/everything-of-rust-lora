@@ -1,18 +1,17 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Master pipeline runner
-set -e
+set -euo pipefail
 
 echo "========================================"
 echo " Starting Rust LoRA Data Pipeline"
 echo "========================================"
 
-if [ -z "$GITHUB_TOKEN" ]; then
-    echo "ERROR: GITHUB_TOKEN environment variable is required!"
-    echo "Set it with: export GITHUB_TOKEN='your_github_token'"
-    exit 1
+if [ -z "${GITHUB_TOKEN:-}" ]; then
+    echo "GITHUB_TOKEN is not set; GitHub collection will use unauthenticated rate limits."
+else
+    echo "GITHUB_TOKEN found. Proceeding with authenticated GitHub requests."
 fi
 
-echo "GITHUB_TOKEN found. Proceeding with pipeline."
 RUST_LORA_RUN=$(uv run python -c 'import uuid; print(uuid.uuid4())')
 export RUST_LORA_RUN
 

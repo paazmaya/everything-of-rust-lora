@@ -123,17 +123,19 @@ def test_check_system_memory() -> None:
             mock_gpu.assert_called_once_with(min_vram_gb=16.0, logger=logger)
 
     # POSIX sysconf sufficient memory (32GB)
+    def sufficient_memory(name: str) -> int:
+        return 8388608 if name == "SC_PHYS_PAGES" else 4096
+
     with patch("torch.cuda.is_available", return_value=False):
-        with patch(
-            "os.sysconf", side_effect=lambda name: 8388608 if name == "SC_PHYS_PAGES" else 4096
-        ):
+        with patch("os.sysconf", side_effect=sufficient_memory):
             assert check_system_memory(min_ram_gb=16.0, logger=logger) is True
 
     # POSIX sysconf insufficient memory (8GB vs 16GB required)
+    def insufficient_memory(name: str) -> int:
+        return 2097152 if name == "SC_PHYS_PAGES" else 4096
+
     with patch("torch.cuda.is_available", return_value=False):
-        with patch(
-            "os.sysconf", side_effect=lambda name: 2097152 if name == "SC_PHYS_PAGES" else 4096
-        ):
+        with patch("os.sysconf", side_effect=insufficient_memory):
             assert check_system_memory(min_ram_gb=16.0, logger=logger) is False
 
     # Non-POSIX or sysconf exception
@@ -153,11 +155,16 @@ def test_check_dependencies() -> None:
     assert check_dependencies(required_packages=["nonexistent_package_xyz"], logger=logger) is False
 
     # Default package list check
-    with patch("builtins.__import__", side_effect=lambda name, *args, **kwargs: MagicMock()):
+    def successful_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        del name, args, kwargs
+        return MagicMock()
+
+    with patch("builtins.__import__", side_effect=successful_import):
         assert check_dependencies(logger=logger) is True
 
     # trust_remote_code with mamba_ssm missing (logs warning but does not fail)
     def import_mock(name: str, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
         if name == "mamba_ssm":
             raise ImportError("No module named mamba_ssm")
         return MagicMock()
@@ -229,6 +236,7 @@ def test_run_preflight_checks_success(tmp_path: Any) -> None:
 
 def test_run_preflight_checks_failure_and_cpu_branch(tmp_path: Any) -> None:
     """Verify run_preflight_checks when dependencies fail and CPU is used with allow_mps=False."""
+    del tmp_path
     cfg = TrainingConfig(model_path="test/model", data_file="does_not_exist.jsonl")
     logger = logging.getLogger("test_validation")
 

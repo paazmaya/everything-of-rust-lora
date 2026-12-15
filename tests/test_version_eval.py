@@ -1,24 +1,87 @@
 """Factual rubric and inference bookkeeping regression tests, without model weights."""
 
+import argparse
 import copy
 import json
 import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Self, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from pytest import CaptureFixture, MonkeyPatch
 
 from lib import version_eval as evaluation
 from lib.coding_eval import check_rust
 from lib.dataset import DEFAULT_RUST_SYSTEM_PROMPT, format_chatml_prompts
 
+Benchmark = list[dict[str, Any]]
+
+
+def no_rows(_rows: Benchmark) -> Benchmark:
+    del _rows
+    return []
+
+
+def duplicate_rows(rows: Benchmark) -> Benchmark:
+    return rows + [rows[0]]
+
+
+def invalid_fact_rows(rows: Benchmark) -> Benchmark:
+    return [{**rows[0], "facts": []}]
+
+
+def empty_alias_rows(rows: Benchmark) -> Benchmark:
+    return [{**rows[0], "facts": [{"id": "x", "any_of": [""]}]}]
+
+
+def empty_sources_rows(rows: Benchmark) -> Benchmark:
+    return [{**rows[0], "sources": []}]
+
+
+def incorrect_reference_rows(rows: Benchmark) -> Benchmark:
+    return [{**rows[0], "reference_answer": "incorrect"}]
+
+
+def old_version_rows(rows: Benchmark) -> Benchmark:
+    return [{**rows[0], "benchmark_version": 1}]
+
+
+INVALID_MUTATIONS: list[Callable[[Benchmark], Benchmark]] = [
+    no_rows,
+    duplicate_rows,
+    invalid_fact_rows,
+    empty_alias_rows,
+    empty_sources_rows,
+    incorrect_reference_rows,
+    old_version_rows,
+]
+
+
+INVALID_REPLACEMENTS: list[dict[str, Any]] = [
+    {"id": ""},
+    {"question_revision": 0},
+    {"facts": [{"id": "", "any_of": ["Rust"]}]},
+    {"facts": [None]},
+    {"facts": [{"id": "x", "any_of": "Rust"}]},
+    {"facts": [{"id": "x", "any_of": ["Rust"]}, {"id": "x", "any_of": ["Rust"]}]},
+    {"type": "reverse_lookup", "answer_version": "1.80"},
+    {"type": "msrv_check", "decision": "perhaps"},
+    {"forbidden": "text"},
+    {"context_versions": ["nonsense"]},
+    {"required_version": "1.80"},
+]
+
 
 @pytest.fixture
-def benchmark():
+def benchmark() -> Benchmark:
     return evaluation.load_benchmark()
 
 
-def test_historical_tie_is_not_identical():
+def test_historical_tie_is_not_identical() -> None:
     reports = [
         json.loads((evaluation.BASE_DIR / name).read_text(encoding="utf-8"))
         for name in ("eval_full_thing_without_lora.json", "eval_full_thing.json")
@@ -39,7 +102,7 @@ def test_historical_tie_is_not_identical():
     "exit_code,outcome",
     [(0, "passed"), (41, "compile_failed"), (42, "test_failed"), (125, "unverified")],
 )
-def test_coding_isolation(exit_code, outcome):
+def test_coding_isolation(exit_code: int, outcome: str) -> None:
     with patch(
         "lib.coding_eval.subprocess.run", return_value=subprocess.CompletedProcess([], exit_code)
     ) as run:
@@ -50,7 +113,7 @@ def test_coding_isolation(exit_code, outcome):
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError(), subprocess.TimeoutExpired("docker", 30)])
-def test_unverified_is_not_scored(error):
+def test_unverified_is_not_scored(error: BaseException) -> None:
     task = evaluation.load_benchmark(evaluation.EXTENSION, 3)[-1]
     with patch("lib.coding_eval.subprocess.run", side_effect=error):
         result = evaluation.score_item(task["reference_answer"], task)
@@ -58,7 +121,7 @@ def test_unverified_is_not_scored(error):
     assert summary["count"] == 0 and summary["coding_outcomes"] == {"unverified": 1}
 
 
-def test_extended_cli_and_formats(monkeypatch, capsys):
+def test_extended_cli_and_formats(monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]) -> None:
     monkeypatch.setattr("sys.argv", ["eval", "--extended", "--benchmark-only"])
     with patch("lib.version_eval.check_rust", return_value="passed"):
         evaluation.main()
@@ -71,7 +134,7 @@ def test_extended_cli_and_formats(monkeypatch, capsys):
     assert not evaluation.score_item("No.", tasks[2])["rubric_pass"]
 
 
-def test_paired_adapter_checks(benchmark):
+def test_paired_adapter_checks(benchmark: Benchmark) -> None:
     model = MagicMock(active_adapters=[])
     with pytest.raises(ValueError, match="active adapter"):
         evaluation.paired_reports(model, None, "adapter", benchmark[0], None, MagicMock())
@@ -80,7 +143,82 @@ def test_paired_adapter_checks(benchmark):
         evaluation.paired_reports(model, None, "adapter", benchmark[0], None, MagicMock())
 
 
-def test_paired_local_peft(tmp_path, monkeypatch, benchmark):
+def adapter_probe_model(
+    statuses: list[SimpleNamespace], logits: torch.Tensor
+) -> tuple[MagicMock, MagicMock]:
+    model = MagicMock(active_adapters=["default"], device="cpu")
+    model.get_model_status.side_effect = statuses
+    model.return_value.logits = logits
+    tokenizer = MagicMock()
+    tokenizer.return_value.to.return_value = {}
+    return model, tokenizer
+
+
+@pytest.mark.parametrize(
+    "statuses,logits,error",
+    [
+        (
+            [
+                SimpleNamespace(
+                    enabled=True,
+                    merged_adapters=[],
+                    num_adapter_layers=1,
+                    active_adapters=["default"],
+                ),
+                SimpleNamespace(enabled=True),
+            ],
+            torch.tensor([[0.0, 1.0]]),
+            "switch off",
+        ),
+        (
+            [
+                SimpleNamespace(
+                    enabled=True,
+                    merged_adapters=[],
+                    num_adapter_layers=1,
+                    active_adapters=["default"],
+                ),
+                SimpleNamespace(enabled=False),
+                SimpleNamespace(enabled=False),
+            ],
+            torch.tensor([[0.0, 1.0]]),
+            "reactivate",
+        ),
+        (
+            [
+                SimpleNamespace(
+                    enabled=True,
+                    merged_adapters=[],
+                    num_adapter_layers=1,
+                    active_adapters=["default"],
+                ),
+                SimpleNamespace(enabled=False),
+                SimpleNamespace(enabled=True),
+            ],
+            torch.tensor([[float("nan"), float("nan")]]),
+            "Non-finite",
+        ),
+    ],
+)
+def test_paired_adapter_probe_rejects_invalid_transitions(
+    benchmark: Benchmark,
+    statuses: list[SimpleNamespace],
+    logits: torch.Tensor,
+    error: str,
+) -> None:
+    model, tokenizer = adapter_probe_model(statuses, logits)
+    with pytest.raises(ValueError, match=error):
+        evaluation.paired_reports(
+            model,
+            tokenizer,
+            "adapter",
+            benchmark[0],
+            None,
+            MagicMock(return_value={}),
+        )
+
+
+def test_paired_local_peft(tmp_path: Path, monkeypatch: MonkeyPatch, benchmark: Benchmark) -> None:
     from peft import LoraConfig, get_peft_model
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -95,7 +233,7 @@ def test_paired_local_peft(tmp_path, monkeypatch, benchmark):
         eos_token="<eos>",
         unk_token="<unk>",
     )
-    tokenizer.save_pretrained(base)
+    cast(Any, tokenizer).save_pretrained(str(base))
     model = GPT2LMHeadModel(
         GPT2Config(
             vocab_size=4,
@@ -107,9 +245,9 @@ def test_paired_local_peft(tmp_path, monkeypatch, benchmark):
             eos_token_id=2,
         )
     )
-    model.save_pretrained(base)
+    cast(Any, model).save_pretrained(str(base))
     peft = get_peft_model(model, LoraConfig(r=2, target_modules=["c_attn"], fan_in_fan_out=True))
-    peft.save_pretrained(adapter)
+    cast(Any, peft).save_pretrained(str(adapter))
     with patch("torch.cuda.is_available", return_value=False):
         report = evaluation.evaluate_model(
             str(base), str(adapter), benchmark[:1], device="cpu", max_new_tokens=2, paired=True
@@ -119,7 +257,7 @@ def test_paired_local_peft(tmp_path, monkeypatch, benchmark):
         for name, parameter in peft.named_parameters():
             if "lora_B" in name:
                 parameter.normal_()
-    peft.save_pretrained(adapter)
+    cast(Any, peft).save_pretrained(str(adapter))
     output = tmp_path / "pair.json"
     monkeypatch.setattr(
         "sys.argv",
@@ -151,7 +289,7 @@ def test_paired_local_peft(tmp_path, monkeypatch, benchmark):
     assert len(payload["comparison"]["paired_changes"]) == 1
 
 
-def test_references_pass(benchmark):
+def test_references_pass(benchmark: Benchmark) -> None:
     assert len(benchmark) == 22
     assert all(evaluation.score_item(i["reference_answer"], i)["rubric_pass"] for i in benchmark)
 
@@ -171,7 +309,7 @@ def test_references_pass(benchmark):
         ("It wasn't 1.80.0.", False),
     ],
 )
-def test_reverse_lookup(response, passed, benchmark):
+def test_reverse_lookup(response: str, passed: bool, benchmark: Benchmark) -> None:
     item = next(i for i in benchmark if i["id"] == "reverse_lazylock")
     assert evaluation.score_item(response, item)["rubric_pass"] is passed
 
@@ -188,12 +326,12 @@ def test_reverse_lookup(response, passed, benchmark):
         ("No. It stabilized in Rust 1.75, rather than 1.80.", False),
     ],
 )
-def test_msrv(response, passed, benchmark):
+def test_msrv(response: str, passed: bool, benchmark: Benchmark) -> None:
     item = next(i for i in benchmark if i["id"] == "msrv_lazylock")
     assert evaluation.score_item(response, item)["rubric_pass"] is passed
 
 
-def test_bounded_aliases_and_question_echo(benchmark):
+def test_bounded_aliases_and_question_echo(benchmark: Benchmark) -> None:
     assert not evaluation.contains("spinning", "Pin")
     assert not evaluation.contains("i do not know", "No")
     item = next(i for i in benchmark if i["id"] == "msrv_core_error")
@@ -207,31 +345,27 @@ def test_bounded_aliases_and_question_echo(benchmark):
 
 @pytest.mark.parametrize(
     "mutation",
-    [
-        lambda rows: [],
-        lambda rows: rows + [rows[0]],
-        lambda rows: [{**rows[0], "facts": []}],
-        lambda rows: [{**rows[0], "facts": [{"id": "x", "any_of": [""]}]}],
-        lambda rows: [{**rows[0], "sources": []}],
-        lambda rows: [{**rows[0], "reference_answer": "incorrect"}],
-        lambda rows: [{**rows[0], "benchmark_version": 1}],
-    ],
+    INVALID_MUTATIONS,
 )
-def test_invalid_benchmarks(tmp_path, benchmark, mutation):
+def test_invalid_benchmarks(
+    tmp_path: Path,
+    benchmark: Benchmark,
+    mutation: Callable[[Benchmark], Benchmark],
+) -> None:
     path = tmp_path / "benchmark.jsonl"
     path.write_text("\n".join(json.dumps(row) for row in mutation(benchmark)))
     with pytest.raises(ValueError):
         evaluation.load_benchmark(path)
 
 
-def test_malformed_json(tmp_path):
+def test_malformed_json(tmp_path: Path) -> None:
     path = tmp_path / "benchmark.jsonl"
     path.write_text("{")
     with pytest.raises(ValueError):
         evaluation.load_benchmark(path)
 
 
-def test_rescore_matches_by_id_and_requires_regeneration(benchmark):
+def test_rescore_matches_by_id_and_requires_regeneration(benchmark: Benchmark) -> None:
     saved = {
         "results": [
             {"id": i["id"], "question": i["question"], "response": i["reference_answer"]}
@@ -252,7 +386,7 @@ def test_rescore_matches_by_id_and_requires_regeneration(benchmark):
         evaluation.rescore({"results": []}, benchmark)
 
 
-def test_prompt_matches_training():
+def test_prompt_matches_training() -> None:
     prompt = evaluation.build_prompt("Question")
     training = format_chatml_prompts(
         {
@@ -266,7 +400,7 @@ def test_prompt_matches_training():
     assert prompt.endswith("<|im_start|>assistant\n")
 
 
-def test_completion_slicing_and_eos():
+def test_completion_slicing_and_eos() -> None:
     tokenizer = MagicMock(eos_token_id=9)
     tokenizer.decode.return_value = " answer "
     tokens = MagicMock()
@@ -279,7 +413,7 @@ def test_completion_slicing_and_eos():
     assert evaluation.decode_completion(tokenizer, tokens, 15, 3)["finish_reason"] == "length"
 
 
-def test_output_never_overwritten(tmp_path):
+def test_output_never_overwritten(tmp_path: Path) -> None:
     path = tmp_path / "report.json"
     evaluation.write_report(path, {"original": True})
     with pytest.raises(FileExistsError):
@@ -287,7 +421,7 @@ def test_output_never_overwritten(tmp_path):
     assert json.loads(path.read_text()) == {"original": True}
 
 
-def test_comparison_rejects_mismatched_runs(benchmark):
+def test_comparison_rejects_mismatched_runs(benchmark: Benchmark) -> None:
     item = benchmark[0]
     row = {
         "id": item["id"],
@@ -295,7 +429,7 @@ def test_comparison_rejects_mismatched_runs(benchmark):
         "question": item["question"],
         **evaluation.score_item(item["reference_answer"], item),
     }
-    base = {
+    base: dict[str, Any] = {
         "benchmark_sha256": "hash",
         "benchmark_ids": [item["id"]],
         "rubric_version": 2,
@@ -306,7 +440,7 @@ def test_comparison_rejects_mismatched_runs(benchmark):
         "adapter_path": None,
         "results": [row],
     }
-    adapter = copy.deepcopy(base)
+    adapter: dict[str, Any] = copy.deepcopy(base)
     adapter["adapter_path"] = "checkpoint"
     assert evaluation.compare_reports(base, adapter)["paired_changes"][0]["rubric_pass_delta"] == 0
     adapter["generation"]["max_new_tokens"] = 512
@@ -320,7 +454,7 @@ def test_comparison_rejects_mismatched_runs(benchmark):
         evaluation.compare_reports(base, adapter)
 
 
-def test_negated_feature_and_wrong_release_fail(benchmark):
+def test_negated_feature_and_wrong_release_fail(benchmark: Benchmark) -> None:
     item = next(i for i in benchmark if i["id"] == "diff_1.64_1.65")
     for response in (
         "Rust 1.65 does not support let-else or Generic Associated Types.",
@@ -329,8 +463,8 @@ def test_negated_feature_and_wrong_release_fail(benchmark):
         assert not evaluation.score_item(response, item)["rubric_pass"]
 
 
-def test_rescore_retains_truncation(benchmark):
-    saved = {
+def test_rescore_retains_truncation(benchmark: Benchmark) -> None:
+    saved: dict[str, Any] = {
         "results": [
             {
                 "id": i["id"],
@@ -348,22 +482,28 @@ def test_rescore_retains_truncation(benchmark):
     assert results[0]["generated_tokens"] == 256
 
 
-def test_dataset_benchmark_overlap_audit(tmp_path, benchmark):
-    row = {
+def test_dataset_benchmark_overlap_audit(tmp_path: Path, benchmark: Benchmark) -> None:
+    row: dict[str, Any] = {
         "instruction": benchmark[0]["question"],
         "input": "",
         "output": benchmark[0]["reference_answer"],
     }
     for name in ("train", "val"):
-        (tmp_path / f"{name}.jsonl").write_text(json.dumps(row) + "\n")
+        leaked = {
+            "instruction": "In which Rust version was this added?",
+            "input": "Target Rust version: 1.80.0",
+            "output": "It was added in 1.80.0.",
+        }
+        (tmp_path / f"{name}.jsonl").write_text(json.dumps(row) + "\n" + json.dumps(leaked) + "\n")
     audit = evaluation.audit_dataset(tmp_path, benchmark)
     assert audit["train"]["exact_normalized_question_hits"] == {benchmark[0]["id"]: 1}
     assert audit["val"]["exact_normalized_reference_hits"] == {benchmark[0]["id"]: 1}
+    assert audit["train"]["reverse_lookup_version_leaks"] == 1
 
 
-def test_mocked_batched_inference_uses_training_chatml(benchmark):
-    class Inputs(dict):
-        def to(self, device):
+def test_mocked_batched_inference_uses_training_chatml(benchmark: Benchmark) -> None:
+    class Inputs(dict[str, torch.Tensor]):
+        def to(self, device: str) -> Self:
             assert device == "cpu"
             return self
 
@@ -394,8 +534,13 @@ def test_mocked_batched_inference_uses_training_chatml(benchmark):
     assert report["generation"]["system_prompt"] == DEFAULT_RUST_SYSTEM_PROMPT
 
 
-def test_cli_modes_and_output_safety(tmp_path, benchmark, monkeypatch, capsys):
-    def run(*args):
+def test_cli_modes_and_output_safety(
+    tmp_path: Path,
+    benchmark: Benchmark,
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+) -> None:
+    def run(*args: str | Path) -> None:
         monkeypatch.setattr("sys.argv", ["eval_version_knowledge.py", *map(str, args)])
         evaluation.main()
 
@@ -404,7 +549,7 @@ def test_cli_modes_and_output_safety(tmp_path, benchmark, monkeypatch, capsys):
     run()
     assert json.loads(capsys.readouterr().out)["reference_facts_validated"] is True
     base_path = tmp_path / "base.json"
-    payload = {
+    payload: dict[str, Any] = {
         "model_path": "test-model",
         "adapter_path": None,
         "generation": {},
@@ -461,9 +606,10 @@ def test_cli_modes_and_output_safety(tmp_path, benchmark, monkeypatch, capsys):
         ["--rescore-file", "old.json", "--model-path", "model"],
         ["--rescore-file", "old.json", "--benchmark-only"],
         ["--adapter-path", "checkpoint"],
+        ["--paired", "--model-path", "model", "--adapter-path", "checkpoint"],
     ],
 )
-def test_cli_rejects_invalid_options(args, monkeypatch):
+def test_cli_rejects_invalid_options(args: list[str], monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr("sys.argv", ["eval_version_knowledge.py", *args])
     with pytest.raises(SystemExit):
         evaluation.main()
@@ -476,18 +622,19 @@ def test_cli_rejects_invalid_options(args, monkeypatch):
         ["--audit-dataset-dir", "data", "--model-path", "model"],
     ],
 )
-def test_cli_rejects_conflicting_modes(args, monkeypatch):
+def test_cli_rejects_conflicting_modes(args: list[str], monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr("sys.argv", ["eval_version_knowledge.py", *args])
     with pytest.raises(ValueError):
         evaluation.main()
 
 
-def test_legacy_diagnostic_and_bad_saved_rows(benchmark):
+def test_legacy_diagnostic_and_bad_saved_rows(benchmark: Benchmark) -> None:
     assert evaluation.score_response("OnceLock", ["OnceLock", "1.70.0"]) == (0.5, ["OnceLock"])
     assert evaluation.score_response("text", []) == (0.0, [])
     for saved in (
         {"results": [None]},
         {"results": [{"id": "item"}]},
+        {"results": [{"response": "answer", "question": "question"}]},
     ):
         with pytest.raises(ValueError):
             evaluation.rescore(saved, benchmark)
@@ -495,34 +642,72 @@ def test_legacy_diagnostic_and_bad_saved_rows(benchmark):
 
 @pytest.mark.parametrize(
     "replacement",
-    [
-        {"id": ""},
-        {"question_revision": 0},
-        {"facts": [{"id": "", "any_of": ["Rust"]}]},
-        {"facts": [{"id": "x", "any_of": ["Rust"]}, {"id": "x", "any_of": ["Rust"]}]},
-        {"type": "reverse_lookup", "answer_version": "1.80"},
-        {"type": "msrv_check", "decision": "perhaps"},
-        {"forbidden": "text"},
-        {"context_versions": ["nonsense"]},
-        {"required_version": "1.80"},
-    ],
+    INVALID_REPLACEMENTS,
 )
-def test_more_invalid_rubric_fields(tmp_path, benchmark, replacement):
+def test_more_invalid_rubric_fields(
+    tmp_path: Path,
+    benchmark: Benchmark,
+    replacement: dict[str, Any],
+) -> None:
     path = tmp_path / "invalid.jsonl"
     path.write_text(json.dumps({**benchmark[0], **replacement}))
     with pytest.raises(ValueError):
         evaluation.load_benchmark(path)
 
 
-def test_benchmark_nonobject_and_empty_lines(tmp_path):
+def test_benchmark_nonobject_and_empty_lines(tmp_path: Path) -> None:
     path = tmp_path / "invalid.jsonl"
     path.write_text("\nnull\n")
     with pytest.raises(ValueError, match="expected an object"):
         evaluation.load_benchmark(path)
 
 
-def test_offline_legacy_scores_and_question_mismatches(benchmark):
-    old = {
+def test_extended_benchmark_rejects_duplicate_ids(benchmark: Benchmark) -> None:
+    args = argparse.Namespace(
+        benchmark_file=evaluation.BENCHMARK_FILE,
+        extended=True,
+    )
+    with (
+        patch("lib.version_eval.load_benchmark", side_effect=[benchmark, benchmark]),
+        pytest.raises(ValueError, match="Duplicate extended benchmark ID"),
+    ):
+        evaluation.benchmark_inputs(args)
+
+
+def test_invalid_coding_harness_is_rejected() -> None:
+    item: dict[str, Any] = {
+        "id": "coding_unknown",
+        "type": "coding",
+        "benchmark_version": 3,
+        "question": "Write Rust",
+        "reference_answer": "fn main() {}",
+        "question_revision": 1,
+        "sources": ["https://example.org"],
+    }
+    with pytest.raises(ValueError, match="Missing fixed Rust harness"):
+        evaluation.validate_item(item, 3)
+
+
+def test_extended_report_records_coding_image(tmp_path: Path, benchmark: Benchmark) -> None:
+    output = tmp_path / "extended.json"
+    args = argparse.Namespace(paired=False, extended=True, output_file=output)
+    payload: dict[str, Any] = {
+        "results": [
+            {
+                "id": item["id"],
+                "type": item["type"],
+                **evaluation.score_item(item["reference_answer"], item),
+            }
+            for item in benchmark
+        ]
+    }
+    evaluation.finish_report(payload, args, benchmark, "hash", evaluation.RUBRIC_VERSION)
+    saved = json.loads(output.read_text())
+    assert saved["coding_image"] == evaluation.IMAGE
+
+
+def test_offline_legacy_scores_and_question_mismatches(benchmark: Benchmark) -> None:
+    old: dict[str, Any] = {
         "results": [
             {
                 "id": i["id"],
@@ -535,7 +720,7 @@ def test_offline_legacy_scores_and_question_mismatches(benchmark):
     }
     results = evaluation.rescore(old, benchmark)
     assert all("legacy_keyword_recall" in r for r in results)
-    results = [
+    results: list[dict[str, Any]] = [
         {
             "id": "x",
             "question": "one",
@@ -545,7 +730,7 @@ def test_offline_legacy_scores_and_question_mismatches(benchmark):
             "review_reasons": [],
         },
     ]
-    base = {
+    base: dict[str, Any] = {
         "benchmark_sha256": "hash",
         "benchmark_ids": ["x"],
         "rubric_version": 2,
@@ -566,7 +751,7 @@ def test_offline_legacy_scores_and_question_mismatches(benchmark):
         evaluation.compare_reports(base, adapter)
 
 
-def test_gpu_adapter_loading_and_truncation(benchmark):
+def test_gpu_adapter_loading_and_truncation(benchmark: Benchmark) -> None:
     tokenizer = MagicMock(eos_token_id=9, pad_token_id=None)
     tokenizer.decode.return_value = "Rust 1.70.0"
     model = MagicMock(device="cpu")

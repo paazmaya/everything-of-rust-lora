@@ -25,7 +25,7 @@ def _load_script(filename: str):
 
 
 def _write_merged_source(directory: Path) -> None:
-    config = {
+    config: dict[str, object] = {
         "architectures": ["NanbeigeForCausalLM"],
         "model_type": "nanbeige",
         "num_hidden_layers": 22,
@@ -34,7 +34,7 @@ def _write_merged_source(directory: Path) -> None:
         "num_loops": 2,
         "skip_loop_final_norm": False,
     }
-    tokenizer = {
+    tokenizer: dict[str, object] = {
         "chat_template": "nanbeige-template",
         "added_tokens_decoder": {
             "166100": {"content": "<|im_start|>"},
@@ -233,6 +233,59 @@ def test_export_scripts_detect_unknown_models_without_qwen_fallback(tmp_path: Pa
     unsloth_export.ensure_chat_template(tmp_path, "custom")
 
     assert (tmp_path / "chat_template.jinja").read_text(encoding="utf-8") == "preserved-template"
+
+
+@pytest.mark.parametrize("filename", ["10_export_ollama.py", "11_export_unsloth.py"])
+def test_export_cutoff_configuration_fails_explicitly(tmp_path: Path, filename: str) -> None:
+    export_module = _load_script(filename)
+    script_dir = tmp_path / "scripts"
+    script_dir.mkdir()
+    export_module.__file__ = str(script_dir / filename)
+
+    with pytest.raises(FileNotFoundError, match="Missing required configuration"):
+        export_module.get_cutoff_date()
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config = config_dir / "cybersec.yaml"
+    config.write_text("- not-a-mapping\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping at the root"):
+        export_module.get_cutoff_date()
+
+    config.write_text("metadata:\n  cutoff_date: '2026-10-11'\n", encoding="utf-8")
+    assert export_module.get_cutoff_date() == "2026-10-11"
+
+
+def test_ollama_validates_cutoff_before_export(tmp_path: Path) -> None:
+    export_module = _load_script("10_export_ollama.py")
+    export_module.__file__ = str(tmp_path / "scripts" / "10_export_ollama.py")
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "vendor/model"})
+    )
+    with (
+        patch.object(export_module, "export_gguf") as canonical,
+        pytest.raises(FileNotFoundError, match="Missing required configuration"),
+    ):
+        export_module.export_to_ollama(str(adapter), "model", "")
+    canonical.assert_not_called()
+
+
+def test_unsloth_validates_cutoff_before_export(tmp_path: Path) -> None:
+    export_module = _load_script("11_export_unsloth.py")
+    export_module.__file__ = str(tmp_path / "scripts" / "11_export_unsloth.py")
+    with (
+        patch.object(export_module, "export_gguf") as canonical,
+        pytest.raises(FileNotFoundError, match="Missing required configuration"),
+    ):
+        export_module.export_gguf_unsloth(
+            "adapter",
+            "vendor/model",
+            tmp_path / "output",
+            "generic",
+        )
+    canonical.assert_not_called()
 
 
 def test_ollama_export_delegates_to_canonical_pipeline(tmp_path: Path) -> None:

@@ -16,6 +16,7 @@ from chromadb.api.types import (
     Where,
 )
 from chromadb.config import Settings
+from chromadb.errors import NotFoundError
 from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
 
@@ -45,6 +46,7 @@ class EmbeddingGemmaEmbeddingFunction(EmbeddingFunction[Any]):
         truncate_dim: int | None = None,
         **kwargs: Any,
     ) -> None:
+        del kwargs
         if device is None:
             if torch.cuda.is_available():
                 device = "cuda"
@@ -59,7 +61,7 @@ class EmbeddingGemmaEmbeddingFunction(EmbeddingFunction[Any]):
         self.truncate_dim = truncate_dim
 
         print(f"Loading embedding model '{model_name}' on device '{device}'...")
-        self.model = SentenceTransformer(
+        self.model: Any = SentenceTransformer(
             model_name_or_path=model_name,
             device=device,
             model_kwargs={"torch_dtype": torch_dtype},
@@ -84,7 +86,7 @@ class EmbeddingGemmaEmbeddingFunction(EmbeddingFunction[Any]):
         if self.truncate_dim is not None:
             encode_kwargs["truncate_dim"] = self.truncate_dim
 
-        embeddings = self.model.encode(processed, **encode_kwargs)
+        embeddings = cast(list[Any], self.model.encode(processed, **encode_kwargs))
         return cast(Embeddings, [emb.tolist() for emb in embeddings])
 
 
@@ -102,6 +104,7 @@ class VectorStore:
         model_filename: str | None = None,
         model_path: str | None = None,
     ) -> None:
+        del model_filename, model_path
         VECTORS_DIR.mkdir(parents=True, exist_ok=True)
         self.embedding_fn = EmbeddingGemmaEmbeddingFunction(
             model_name=model_name,
@@ -114,8 +117,8 @@ class VectorStore:
         if reset:
             try:
                 self.client.delete_collection("rust_docs")
-            except Exception:
-                pass
+            except NotFoundError:
+                logger.debug("No existing rust_docs collection to reset")
             self.collection = self.client.create_collection(
                 name="rust_docs",
                 embedding_function=self.embedding_fn,
@@ -144,7 +147,7 @@ class VectorStore:
                     ) from e
             else:
                 raise
-        except Exception:
+        except NotFoundError:
             self.collection = self.client.create_collection(
                 name="rust_docs",
                 embedding_function=self.embedding_fn,
@@ -155,8 +158,8 @@ class VectorStore:
         """Clear and recreate the collection."""
         try:
             self.client.delete_collection("rust_docs")
-        except Exception:
-            pass
+        except NotFoundError:
+            logger.debug("No existing rust_docs collection to reset")
         self.collection = self.client.create_collection(
             name="rust_docs",
             embedding_function=self.embedding_fn,

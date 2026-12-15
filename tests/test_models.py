@@ -2,7 +2,7 @@ from unittest.mock import patch
 
 import pytest
 
-from lib.models import main
+from lib.models import granite, main, nemotron3_nano
 
 
 @pytest.mark.parametrize(
@@ -65,3 +65,33 @@ def test_bad_selection(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exit:
         main(argv)
     assert exit.value.code == 2
+
+
+def test_granite_variant_preserves_custom_output_directory() -> None:
+    with patch("lib.models.execute_training_pipeline") as pipeline:
+        main(
+            [
+                "granite4.2-8B",
+                "--model-path",
+                "ibm-granite/granite-4.2-3b",
+                "--output-dir",
+                "custom/output",
+            ]
+        )
+    config = pipeline.call_args.args[0]
+    assert config.model_path.endswith("3b")
+    assert config.output_dir == "custom/output"
+    assert granite.detect_model_variant("local/granite-8B") == "8B"
+    assert granite.detect_model_variant("local/granite-default") == "8B"
+
+
+@pytest.mark.parametrize(
+    ("model_path", "variant"),
+    [
+        ("NVIDIA/Nemotron-3.5-Lightning", "3.5-Lightning"),
+        ("NVIDIA/Nemotron-3-Nano", "3-Nano"),
+        ("NVIDIA/Nemotron-Unknown", "unknown"),
+    ],
+)
+def test_nemotron_variant_detection(model_path: str, variant: str) -> None:
+    assert nemotron3_nano.detect_model_variant(model_path) == variant
