@@ -2,11 +2,13 @@
 Dataset loading and prompt formatting utilities.
 """
 
+import json
 import logging
-from collections.abc import Callable, Sized
-from typing import Any
-
-from datasets import load_dataset
+import re
+from collections.abc import Callable, Iterator, Sized
+from importlib import import_module
+from pathlib import Path
+from typing import Any, Protocol
 
 _logger = logging.getLogger("rust_lora.dataset")
 
@@ -71,6 +73,17 @@ def format_alpaca_prompts(examples: dict[str, list[str]]) -> dict[str, list[str]
 PromptFormatter = Callable[[dict[str, list[str]]], dict[str, list[str]]]
 
 
+class _RawDataset(Protocol):
+    def map(self, function: PromptFormatter, *, batched: bool) -> Any: ...
+
+
+class _LoadDataset(Protocol):
+    def __call__(self, path: str, *, data_files: str, split: str) -> _RawDataset: ...
+
+
+load_dataset: _LoadDataset = import_module("datasets").load_dataset
+
+
 def format_probe_prompt(question: str, formatter: PromptFormatter) -> str:
     marker = "__RUST_LORA_BENCHMARK_ANSWER__"
     text = formatter({"instruction": [question], "input": [""], "output": [marker]})["text"][0]
@@ -81,9 +94,126 @@ def format_probe_prompt(question: str, formatter: PromptFormatter) -> str:
     return text.split(marker, 1)[0]
 
 
+def _document_blocks(output: str) -> Iterator[str]:
+    """Yield lossless Markdown units; even an unterminated fence stays together."""
+    lines: list[str] = []
+    fence = ""
+    boundary = False
+    for line in output.splitlines(keepends=True):
+        stripped = line.strip()
+        if fence:
+            lines.append(line)
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+                boundary = True
+            continue
+        opener = re.match(r"`{3,}|~{3,}", stripped)
+        heading = re.match(r"#{1,6}(?:\s|$)", stripped)
+        if stripped and lines and (boundary or opener or heading):
+            yield "".join(lines)
+            lines.clear()
+        lines.append(line)
+        boundary = not stripped
+        if opener:
+            fence = opener.group()
+    if lines:
+        yield "".join(lines)
+
+
+def _token_count(text: str, tokenizer: Any) -> int:
+    # TRL appends EOS to plain text before applying the tokenizer's special tokens.
+    eos = getattr(tokenizer, "eos_token", None)
+    if isinstance(eos, str) and not text.endswith(eos):
+        text += eos
+    return len(tokenizer.encode(text))
+
+
+def _split_document(
+    row: dict[str, Any],
+    formatter: PromptFormatter,
+    tokenizer: Any,
+    limit: int,
+    identity: str,
+) -> list[dict[str, Any]]:
+    def measure(output: str) -> tuple[dict[str, Any], int]:
+        part: dict[str, Any] = {**row, "output": output}
+        batch = {key: [value] for key, value in part.items() if key != "text"}
+        part["text"] = formatter(batch)["text"][0]
+        return part, _token_count(part["text"], tokenizer)
+
+    parts: list[dict[str, Any]] = []
+    current = None
+    for block in _document_blocks(row["output"]):
+        candidate, length = measure((current["output"] if current else "") + block)
+        if length > limit and current:
+            parts.append(current)
+            candidate, length = measure(block)
+        if length > limit:
+            raise ValueError(f"{identity}: indivisible block has {length} tokens (limit {limit})")
+        current = candidate
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _expand_rows(dataset: Any, expanded: dict[int, list[dict[str, Any]]]) -> Any:
+    def expand(batch: dict[str, list[Any]], indices: list[int]) -> dict[str, list[Any]]:
+        result: dict[str, list[Any]] = {key: [] for key in batch}
+        result.setdefault("_source_row", [])
+        for offset, index in enumerate(indices):
+            parts = expanded.get(index) or [{key: values[offset] for key, values in batch.items()}]
+            for part in parts:
+                for key, values in result.items():
+                    values.append(part.get(key, index + 1))
+        return result
+
+    if isinstance(dataset, list):
+        dataset = import_module("datasets").Dataset.from_list(dataset)
+    return dataset.map(expand, batched=True, with_indices=True, keep_in_memory=True)
+
+
+def check_training_lengths(
+    dataset: Any,
+    tokenizer: Any,
+    limit: int | None,
+    data_file: str,
+    formatter: PromptFormatter,
+    *,
+    provenance: Path | None = None,
+) -> Any:
+    """Check formatted examples, expanding only explicitly identified documentation."""
+    replacements: dict[int, tuple[dict[str, Any], int]] = {}
+    for index, row in enumerate(dataset):
+        length = (
+            len(row["input_ids"]) if "input_ids" in row else _token_count(row["text"], tokenizer)
+        )
+        if limit is None or length <= limit:
+            continue
+        replacements[index] = (row, length)
+
+    if not replacements or limit is None:
+        return dataset
+
+    identities: dict[int, dict[str, Any]] = {}
+    if provenance and provenance.is_file():
+        with provenance.open(encoding="utf-8") as stream:
+            identities = {i: json.loads(line) for i, line in enumerate(stream) if i in replacements}
+
+    expanded: dict[int, list[dict[str, Any]]] = {}
+    for index, (row, length) in replacements.items():
+        meta = identities.get(index, row)
+        source = meta.get("source_group") or meta.get("group") or meta.get("id") or ""
+        identity = f"{data_file} row {index + 1} {source}".rstrip()
+        if meta.get("kind") != "document" or not row.get("output") or "input_ids" in row:
+            raise ValueError(f"{identity}: {length} tokens (limit {limit})")
+        expanded[index] = _split_document(row, formatter, tokenizer, limit, identity)
+
+    return _expand_rows(dataset, expanded)
+
+
 def load_and_prepare_dataset(
     data_file: str,
-    prompt_formatter_fn: Callable[[dict[str, list[str]]], dict[str, list[str]]],
+    prompt_formatter_fn: PromptFormatter,
     tokenizer: Any | None = None,
     max_seq_length: int | None = None,
     logger: logging.Logger | None = None,
@@ -99,10 +229,15 @@ def load_and_prepare_dataset(
     log.info("Formatting dataset with prompt template...")
     formatted_dataset = dataset.map(prompt_formatter_fn, batched=True)
 
-    if tokenizer is not None and len(formatted_dataset) > 0:
-        sample_text = formatted_dataset[0]["text"]
-        sample_tokens = len(tokenizer.encode(sample_text))
-        limit_msg = f" (max limit: {max_seq_length})" if max_seq_length else ""
-        log.info(f"Sample token length: {sample_tokens} tokens{limit_msg}")
-
-    return formatted_dataset
+    if tokenizer is None:
+        if max_seq_length is not None:
+            raise ValueError("A tokenizer is required to enforce max_seq_length")
+        return formatted_dataset
+    return check_training_lengths(
+        formatted_dataset,
+        tokenizer,
+        max_seq_length,
+        data_file,
+        prompt_formatter_fn,
+        provenance=Path(data_file).with_suffix(".provenance.jsonl"),
+    )

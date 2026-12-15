@@ -88,7 +88,15 @@ Generate a token at: https://github.com/settings/tokens (requires `repo` and `re
    - `metadata`: Additional context (crate name, edition, version, diffs, etc.)
    - `collected_at`: ISO timestamp
 
-   **Error Handling**: All errors are logged to stdout. If collection is interrupted, you can resume by re-running the same script—already-collected pages are cached and skipped.
+   **Refresh and recovery**: The full Bash and PowerShell pipelines assign a fresh
+   `RUST_LORA_RUN` ID and refetch pages so cached HTTP validators cannot hide
+   changed parsers or missing files. Only records from that run are transformed.
+   JSON files are replaced atomically. For manual collection, set the same new
+   `RUST_LORA_RUN` value for all selected collectors and transformation. Reuse
+   that value to retry interrupted collectors, then unset it after transformation.
+   Without a run ID, manual collection can skip unchanged pages and transformation
+   includes historical raw files. `RUST_LORA_REFRESH=1` bypasses HTTP validators
+   without restricting transformation to a particular run.
 
    **Version Awareness**: Crate versions, GitHub release tags, changelog sections, and Rust editions are automatically extracted and partitioned under `data/raw/{source}/{version}/`. When new versions are pulled in subsequent runs, previous versions are preserved. See [VERSIONING.md](VERSIONING.md) for full details.
 
@@ -100,11 +108,19 @@ Generate a token at: https://github.com/settings/tokens (requires `repo` and `re
 
    _Outputs to `data/processed/all_chunks.jsonl`_
    **Data Quality**: The transform script applies several validation checks:
-   - **Minimum content length**: 200 characters (filters low-value snippets)
-   - **Boilerplate detection**: Removes copyright notices, "Follow us on X", "Subscribe", etc. (prevents LLM degradation)
-   - **Navigation/footer filtering**: Skips content with >30% link density (nav menus are not useful for training)
-   - **Version-aware deduplication**: Deduplicates using `sha256(source_type:library:version:content)`, ensuring shared code between different versions is preserved for each version while removing identical duplicates within the same version.
-   - **Token counting**: Uses tiktoken to count tokens for training efficiency
+   - Short declarations, code and meaningful prose can survive without a fixed page-size minimum.
+   - Invalid records, boilerplate and navigation exclusions are counted by source and reason.
+   - Deduplication uses source type, library, version, title and content. Matching records keep their source URLs and raw paths.
+   - Token counts at this stage are estimates, not training limits.
+
+   Full runs require usable records from `official_docs`, `official_releases`,
+   `docs_rs`, `github`, `esp_rs`, `blogs` and `cybersec`. A missing family stops
+   publication. For a partial corpus, select the same families in both commands:
+
+   ```bash
+   uv run python scripts/06_transform_data.py --families official_docs docs_rs
+   uv run python scripts/08_create_dataset.py --families official_docs docs_rs
+   ```
 
    The script outputs a validation summary showing:
    - How many chunks were accepted vs. filtered at each stage
@@ -143,6 +159,15 @@ Generate a token at: https://github.com/settings/tokens (requires `repo` and `re
    final fraction can be lower. Actual counts, category distributions, checksums,
    and zero-overlap checks are recorded in `data/datasets/split_manifest.json`;
    row-aligned provenance is stored in `*.provenance.jsonl` sidecars.
+
+   Keep the manifest and both sidecars with the generated splits. Training checks
+   their checksums before loading the model. If verification fails, restore the
+   whole matching snapshot or regenerate it. Before training, every formatted
+   example is checked with the selected tokenizer and sequence limit. Oversized
+   documentation is split in memory at Markdown boundaries, never inside a fenced
+   block. An indivisible block or answer over the limit stops training with the
+   source row and token count. Correct that source and regenerate rather than
+   truncating it. Standalone examples without `kind: document` are indivisible.
 
    Existing generated files are preserved under `data/datasets/backups/` before
    replacement. Regeneration uses the current local corpus, not necessarily the

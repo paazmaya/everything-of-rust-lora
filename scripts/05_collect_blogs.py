@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 import hashlib
-import json
 import logging
 import re
 import sys
 import time
 from collections import deque
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urldefrag, urljoin, urlparse
 
-import feedparser
-import html2text
 import requests
 import yaml
 from bs4 import BeautifulSoup
-from cache_utils import CachedSession
+from cache_utils import CachedSession, write_json
+from html_utils import page_title, to_markdown
 from tqdm import tqdm
 
 # Configure logging
@@ -31,7 +30,15 @@ RAW_DIR = BASE_DIR / "data" / "raw"
 CONFIG_DIR = BASE_DIR / "config"
 
 
-def extract_feed_version(entry: Any) -> tuple[str, str]:
+class FeedEntry(Protocol):
+    link: str
+    title: str
+
+    def get(self, key: str, default: str | None = None) -> Any: ...
+    def __getitem__(self, key: str) -> Any: ...
+
+
+def extract_feed_version(entry: FeedEntry) -> tuple[str, str]:
     """Extract release or date-based version from feed entry."""
     title = str(entry.get("title", ""))
     # Check for Rust release announcements, e.g. "Announcing Rust 1.75.0"
@@ -69,8 +76,6 @@ class BlogsCollector:
         session = requests.Session()
         session.headers.update({"User-Agent": "RustLoRA/1.0"})
         self.session: CachedSession = CachedSession(session)
-        self.h2t = html2text.HTML2Text()
-        self.h2t.ignore_images = True
 
         # Load blogs, best_practices, security, and web_frameworks sources
         with open(CONFIG_DIR / "sources.yaml") as f:
@@ -95,9 +100,9 @@ class BlogsCollector:
 
     def collect_feed(self, url: str, rel: str, name: str | None = None) -> None:
         source_name = name or rel.split("/")[-1]
-        feed = feedparser.parse(url)
+        entries: list[FeedEntry] = import_module("feedparser").parse(url).entries
 
-        for entry in tqdm(feed.entries, desc=source_name, leave=False):
+        for entry in tqdm(entries, desc=source_name, leave=False):
             try:
                 sys.stdout.write(".")
                 sys.stdout.flush()
@@ -105,12 +110,12 @@ class BlogsCollector:
                 r = self.session.get(entry.link, timeout=30)
                 if not r:  # Content not modified
                     continue
-                s = BeautifulSoup(r.text, "lxml")
+                s = BeautifulSoup(r.content, "lxml")
                 article = (
                     s.find("article") or s.find("main") or s.find("div", class_="content") or s.body
                 )
-                content = self.h2t.handle(str(article)) if article else ""
-                if len(content) > 300:
+                content = to_markdown(article) if article else ""
+                if content:
                     version, version_type = extract_feed_version(entry)
                     pub_date = str(entry.get("published") or entry.get("updated") or "")
                     h = hashlib.sha256(
@@ -118,30 +123,29 @@ class BlogsCollector:
                     ).hexdigest()[:16]
                     target_dir = self.output_base / rel / version
                     target_dir.mkdir(parents=True, exist_ok=True)
-                    with open(target_dir / f"{h}.json", "w") as f:
-                        json.dump(
-                            {
-                                "source": "blogs",
-                                "source_type": "blogs",
-                                "library": source_name,
+                    write_json(
+                        target_dir / f"{h}.json",
+                        {
+                            "source": "blogs",
+                            "source_type": "blogs",
+                            "library": source_name,
+                            "version": version,
+                            "version_type": version_type,
+                            "is_latest": True,
+                            "url": entry.link,
+                            "title": entry.title,
+                            "content": content,
+                            "metadata": {
+                                "feed_url": url,
+                                "source": source_name,
+                                "published": pub_date,
                                 "version": version,
                                 "version_type": version_type,
-                                "is_latest": True,
-                                "url": entry.link,
-                                "title": entry.title,
-                                "content": content,
-                                "metadata": {
-                                    "feed_url": url,
-                                    "source": source_name,
-                                    "published": pub_date,
-                                    "version": version,
-                                    "version_type": version_type,
-                                },
-                                "collected_at": datetime.now().isoformat(),
                             },
-                            f,
-                            indent=2,
-                        )
+                            "collected_at": datetime.now().isoformat(),
+                        },
+                        "blogs",
+                    )
             except requests.Timeout as e:
                 logger.warning(f"Timeout fetching {entry.link}: {e}")
             except Exception as e:
@@ -162,37 +166,36 @@ class BlogsCollector:
                 r = self.session.get(raw_url, timeout=30)
                 if not r:
                     continue
-                content = r.text
-                if len(content) > 200:
+                content = r.content.decode("utf-8")
+                if content.strip():
                     target_dir = out_dir / "current"
                     target_dir.mkdir(parents=True, exist_ok=True)
                     h = hashlib.sha256(
                         f"best_practices:{source_name}:current:{raw_url}:{content}".encode()
                     ).hexdigest()[:16]
-                    with open(target_dir / f"{h}.json", "w") as f:
-                        json.dump(
-                            {
-                                "source": "best_practices",
-                                "source_type": "best_practices",
-                                "library": source_name,
+                    write_json(
+                        target_dir / f"{h}.json",
+                        {
+                            "source": "best_practices",
+                            "source_type": "best_practices",
+                            "library": source_name,
+                            "version": "current",
+                            "version_type": "git_branch",
+                            "is_latest": True,
+                            "url": raw_url,
+                            "title": source_name.replace("_", " ").title(),
+                            "content": content,
+                            "metadata": {
+                                "site_url": url,
+                                "source": source_name,
+                                "repo": repo,
+                                "branch": branch,
                                 "version": "current",
-                                "version_type": "git_branch",
-                                "is_latest": True,
-                                "url": url,
-                                "title": source_name.replace("_", " ").title(),
-                                "content": content,
-                                "metadata": {
-                                    "site_url": url,
-                                    "source": source_name,
-                                    "repo": repo,
-                                    "branch": branch,
-                                    "version": "current",
-                                },
-                                "collected_at": datetime.now().isoformat(),
                             },
-                            f,
-                            indent=2,
-                        )
+                            "collected_at": datetime.now().isoformat(),
+                        },
+                        "blogs",
+                    )
                     break
             except Exception as e:
                 logger.warning(f"Error fetching repo {repo}: {e}")
@@ -248,15 +251,10 @@ class BlogsCollector:
         main = self._extract_site_content(soup)
         if not main:
             return
-        title_tag = soup.find("h1")
-        if title_tag:
-            title_text = title_tag.get_text(strip=True)
-        elif soup.title and soup.title.string:
-            title_text = soup.title.string.strip()
-        else:
-            title_text = rel.split("/")[-1]
-        md = self.h2t.handle(str(main))
-        if len(md) <= 200:
+        fallback = soup.title.get_text(strip=True) if soup.title else rel.split("/")[-1]
+        title_text = page_title(main, fallback)
+        md = to_markdown(main)
+        if not md:
             return
         version, version_type = extract_site_version(link)
         target_dir = out_dir / version
@@ -264,29 +262,28 @@ class BlogsCollector:
         h = hashlib.sha256(
             f"best_practices:{source_name}:{version}:{link}:{md}".encode()
         ).hexdigest()[:16]
-        with open(target_dir / f"{h}.json", "w") as f:
-            json.dump(
-                {
-                    "source": "best_practices",
-                    "source_type": "best_practices",
-                    "library": source_name,
+        write_json(
+            target_dir / f"{h}.json",
+            {
+                "source": "best_practices",
+                "source_type": "best_practices",
+                "library": source_name,
+                "version": version,
+                "version_type": version_type,
+                "is_latest": True,
+                "url": link,
+                "title": title_text,
+                "content": md,
+                "metadata": {
+                    "site_url": base_url,
+                    "source": source_name,
                     "version": version,
                     "version_type": version_type,
-                    "is_latest": True,
-                    "url": link,
-                    "title": title_text,
-                    "content": md,
-                    "metadata": {
-                        "site_url": base_url,
-                        "source": source_name,
-                        "version": version,
-                        "version_type": version_type,
-                    },
-                    "collected_at": datetime.now().isoformat(),
                 },
-                f,
-                indent=2,
-            )
+                "collected_at": datetime.now().isoformat(),
+            },
+            "blogs",
+        )
 
     def _compute_base_path(self, parsed_path: str) -> str:
         parts = [p for p in parsed_path.split("/") if p]
@@ -309,7 +306,7 @@ class BlogsCollector:
         r = self.session.get(current_url, timeout=30)
         if not r:
             return
-        soup = BeautifulSoup(r.text, "lxml")
+        soup = BeautifulSoup(r.content, "lxml")
         self._process_site_link(soup, current_url, out_dir, base_url, rel, source_name)
         for a in soup.find_all("a", href=True):
             href = str(a.get("href", "")).strip()

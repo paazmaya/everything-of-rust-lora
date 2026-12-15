@@ -13,7 +13,6 @@ Outputs to data/raw/cybersec/{rustsec,kali,lotl,hardening}/
 
 import hashlib
 import io
-import json
 import logging
 import os
 import re
@@ -24,7 +23,7 @@ from typing import Any, cast
 
 import requests
 import yaml
-from cache_utils import CachedSession
+from cache_utils import CachedSession, is_array, is_record, write_json
 
 # Configure logging
 logging.basicConfig(
@@ -81,7 +80,7 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
         except Exception:
             try:
                 loaded = yaml.safe_load(fm_text)
-                meta: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
+                meta = loaded if is_record(loaded) else {}
                 return meta, body.strip()
             except Exception:
                 return {}, body.strip()
@@ -135,7 +134,7 @@ def _extract_version(patched_vers: list[str]) -> str:
 
 def _get_dict(data: dict[str, Any], key: str) -> dict[str, Any]:
     val = data.get(key)
-    return val if isinstance(val, dict) else {}
+    return val if is_record(val) else {}
 
 
 class CybersecCollector:
@@ -151,12 +150,11 @@ class CybersecCollector:
         if config_path.exists():
             with open(config_path) as f:
                 loaded_cfg = yaml.safe_load(f)
-                self.config: dict[str, Any] = loaded_cfg if isinstance(loaded_cfg, dict) else {}
+                self.config: dict[str, Any] = loaded_cfg if is_record(loaded_cfg) else {}
         else:
             self.config: dict[str, Any] = {}
 
-        meta = self.config.get("metadata", {})
-        cutoff = meta.get("cutoff_date") if isinstance(meta, dict) else None
+        cutoff = _get_dict(self.config, "metadata").get("cutoff_date")
         self.cutoff_date: str = str(cutoff or datetime.now().strftime("%Y-%m-%d"))
         logger.info(f"Initialized CybersecCollector with knowledge cutoff date: {self.cutoff_date}")
 
@@ -192,7 +190,7 @@ class CybersecCollector:
         safe_name = re.sub(r"[^\w\s-]", "", fname_prefix).strip()[:50].replace(" ", "_")
         target_file = subdir / f"{safe_name}_{h}.json"
 
-        data = {
+        data: dict[str, Any] = {
             "source": source,
             "source_type": "cybersec",
             "library": library,
@@ -214,8 +212,7 @@ class CybersecCollector:
             },
         }
 
-        with open(target_file, "w") as f:
-            json.dump(data, f, indent=2)
+        write_json(target_file, data, "cybersec")
 
     def _parse_rustsec_fields(self, member_name: str, meta: dict[str, Any]) -> dict[str, Any]:
         adv_dict = _get_dict(meta, "advisory") or meta
@@ -432,7 +429,7 @@ class CybersecCollector:
         detection = doc.get("Detection", [])
         full_commands_text = ""
         for cmd_entry in commands:
-            if isinstance(cmd_entry, dict):
+            if is_record(cmd_entry):
                 cat = str(cmd_entry.get("Category", "Execution"))
                 cmd_str = str(cmd_entry.get("Command", ""))
                 use_case = str(cmd_entry.get("UseCase", ""))
@@ -441,7 +438,7 @@ class CybersecCollector:
 
         detection_text = ""
         for det in detection:
-            if isinstance(det, dict):
+            if is_record(det):
                 detection_text += f"- {det.get('IOC', '')}\n"
             elif isinstance(det, str):
                 detection_text += f"- {det}\n"
@@ -497,7 +494,7 @@ class CybersecCollector:
             except Exception:
                 continue
 
-            if not isinstance(loaded, dict):
+            if not is_record(loaded):
                 continue
 
             doc: dict[str, Any] = loaded
@@ -516,9 +513,9 @@ class CybersecCollector:
         fn_text = ""
         for fn_name, fn_list in functions.items():
             fn_text += f"\n### Function: {fn_name}\n"
-            if isinstance(fn_list, list):
+            if is_array(fn_list):
                 for item in fn_list:
-                    if isinstance(item, dict):
+                    if is_record(item):
                         desc_item = str(item.get("description", ""))
                         code_item = str(item.get("code", ""))
                         fn_text += f"- **Usage**: {desc_item}\n```bash\n{code_item}\n```\n"
@@ -1408,6 +1405,7 @@ class CybersecCollector:
         logger.info(f"   Kali Linux Tools:          {kali_count}")
         logger.info(f"   Hardening & Unsoundness:   {hardening_count}")
         logger.info(f"   Total Raw Documents:       {total}")
+        logger.info("   HTTP cache: %s", self.session.get_stats())
         logger.info(f"   Knowledge Cutoff Date:     {self.cutoff_date}")
         logger.info(LOG_SEPARATOR)
 

@@ -1,8 +1,14 @@
 """Tests for lib.dataset module."""
 
+import json
 import logging
+from importlib import import_module
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from lib.config import TrainingConfig
 from lib.dataset import (
     ALPACA_PROMPT_TEMPLATE,
     CHATML_PROMPT_TEMPLATE,
@@ -11,6 +17,7 @@ from lib.dataset import (
     format_chatml_prompts,
     load_and_prepare_dataset,
 )
+from lib.engine import run_sft_training
 
 
 def test_format_chatml_prompts_with_and_without_input() -> None:
@@ -73,11 +80,12 @@ def test_format_alpaca_prompts() -> None:
 
 
 def test_load_and_prepare_dataset_with_tokenizer() -> None:
-    """Verify load_and_prepare_dataset loads, formats, and logs sample token length."""
+    """Verify load_and_prepare_dataset loads, formats, and measures token length."""
     mock_raw_dataset = [{"instruction": "test", "input": "", "output": "result"}]
 
-    class MockDataset(list):
+    class MockDataset(list[dict[str, str]]):
         def map(self, fn: object, batched: bool = True) -> "MockDataset":
+            assert callable(fn) and batched
             return MockDataset([{"text": "Sample prompt text"}])
 
     mock_loaded = MockDataset(mock_raw_dataset)
@@ -105,6 +113,7 @@ def test_load_and_prepare_dataset_without_tokenizer_and_unsized() -> None:
 
     class UnsizedDataset:
         def map(self, fn: object, batched: bool = True) -> list[dict[str, str]]:
+            assert callable(fn) and batched
             return [{"text": "Mapped text"}]
 
     mock_loaded = UnsizedDataset()
@@ -123,8 +132,9 @@ def test_load_and_prepare_dataset_without_tokenizer_and_unsized() -> None:
 def test_load_and_prepare_dataset_empty_with_tokenizer() -> None:
     """Verify load_and_prepare_dataset when formatted dataset has length 0."""
 
-    class MockEmptyDataset(list):
+    class MockEmptyDataset(list[dict[str, str]]):
         def map(self, fn: object, batched: bool = True) -> "MockEmptyDataset":
+            assert callable(fn) and batched
             return MockEmptyDataset()
 
     mock_loaded = MockEmptyDataset()
@@ -139,3 +149,116 @@ def test_load_and_prepare_dataset_empty_with_tokenizer() -> None:
         )
         assert len(res) == 0
         mock_tokenizer.encode.assert_not_called()
+
+
+class CharacterTokenizer:
+    eos_token = "<|im_end|>"
+
+    def encode(self, text: str) -> list[int]:
+        return [0, *map(ord, text)]
+
+
+def _write_rows(path: Path, *rows: dict[str, str]) -> None:
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def _row(output: str) -> dict[str, str]:
+    return {"instruction": "Explain Rust 1.80", "input": "crate::Δ", "output": output}
+
+
+def _chat(output: str) -> str:
+    return format_chatml_prompts({k: [v] for k, v in _row(output).items()})["text"][0]
+
+
+def test_standalone_exact_limit_and_template_overhead(tmp_path: Path) -> None:
+    path = tmp_path / "custom.jsonl"
+    _write_rows(path, _row("first"), _row("second"))
+    tokenizer = CharacterTokenizer()
+    limit = len(tokenizer.encode(_chat("second")))
+    result = load_and_prepare_dataset(str(path), format_chatml_prompts, tokenizer, limit)
+    assert isinstance(result, import_module("datasets").Dataset)
+    assert result[:] == {
+        **{key: [value, _row("second")[key]] for key, value in _row("first").items()},
+        "text": [_chat("first"), _chat("second")],
+    }
+    with pytest.raises(ValueError, match=rf"custom.jsonl.*row 2.*{limit}.*{limit - 1}"):
+        load_and_prepare_dataset(str(path), format_chatml_prompts, tokenizer, limit - 1)
+
+    alpaca = ALPACA_PROMPT_TEMPLATE.format(*_row("second").values())
+    length = len(tokenizer.encode(alpaca + tokenizer.eos_token))
+    with pytest.raises(ValueError, match=rf"row 2.*{length}.*{length - 1}"):
+        load_and_prepare_dataset(str(path), format_alpaca_prompts, tokenizer, length - 1)
+
+
+def test_split_document_preserves_order_context_and_fences(tmp_path: Path) -> None:
+    path = tmp_path / "train.jsonl"
+    code = "````rust\nfn demo() {\n\n    // ```\n}\n````\n"
+    output = "First paragraph\n## Details\nsecond paragraph\n\n" + code + "Final Δ"
+    _write_rows(path, _row("before"), _row(output), _row("after"))
+    _write_rows(
+        path.with_suffix(".provenance.jsonl"),
+        {"kind": "answer"},
+        {"kind": "document", "source_group": "book"},
+        {"kind": "answer"},
+    )
+    original = path.read_bytes()
+    tokenizer = CharacterTokenizer()
+    limit = len(tokenizer.encode(_chat(code)))
+    result = load_and_prepare_dataset(str(path), format_chatml_prompts, tokenizer, limit)
+    assert result[0]["text"] == _chat("before")
+    assert result[-1]["text"] == _chat("after")
+    parts = list(result)[1:-1]
+    assert "".join(part["output"] for part in parts) == output
+    assert code in [part["output"] for part in parts]
+    for part in parts:
+        assert part["_source_row"] == 2
+        assert part["text"] == _chat(part["output"])
+        assert len(tokenizer.encode(part["text"])) <= limit
+    assert path.read_bytes() == original
+
+
+def test_standalone_document_requires_explicit_kind(tmp_path: Path) -> None:
+    path = tmp_path / "custom.jsonl"
+    output = "first\n\nsecond"
+    tokenizer = CharacterTokenizer()
+    limit = len(tokenizer.encode(_chat("first\n\n")))
+    _write_rows(path, _row(output))
+    with pytest.raises(ValueError, match="row 1"):
+        load_and_prepare_dataset(str(path), format_chatml_prompts, tokenizer, limit)
+
+    _write_rows(path, {**_row(output), "kind": "document", "id": "book"})
+    result = load_and_prepare_dataset(str(path), format_chatml_prompts, tokenizer, limit)
+    assert result[:]["output"] == ["first\n\n", "second"]
+    assert result[:]["id"] == ["book", "book"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "output"),
+    [
+        ("answer", "first\n\nsecond\n\nthird"),
+        ("document", "~~~rust\none\n\ntwo\n~~~"),
+        ("document", "first\n\none long paragraph"),
+    ],
+)
+def test_indivisible_rows_block_training(tmp_path: Path, kind: str, output: str) -> None:
+    path = tmp_path / "train.jsonl"
+    _write_rows(path, _row(output))
+    _write_rows(path.with_suffix(".provenance.jsonl"), {"kind": kind, "source_group": "book"})
+    tokenizer = CharacterTokenizer()
+    limit = len(tokenizer.encode(_chat("1234567890")))
+    with pytest.raises(ValueError, match=rf"row 1.*book.*\d+ tokens.*{limit}"):
+        load_and_prepare_dataset(str(path), format_chatml_prompts, tokenizer, limit)
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [{"text": ["short", "much longer"]}, {"input_ids": [[1], [2] * 17]}],
+)
+def test_direct_training_rejects_oversized_examples(
+    columns: dict[str, list[str] | list[list[int]]],
+) -> None:
+    dataset = import_module("datasets").Dataset.from_dict(columns)
+    config = TrainingConfig(model_path="test/model", max_seq_length=16)
+    with patch("lib.engine.SFTTrainer") as trainer, pytest.raises(ValueError, match="row 2"):
+        run_sft_training(None, CharacterTokenizer(), dataset, config)
+    trainer.assert_not_called()

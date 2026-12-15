@@ -13,6 +13,8 @@ if [ -z "$GITHUB_TOKEN" ]; then
 fi
 
 echo "GITHUB_TOKEN found. Proceeding with pipeline."
+RUST_LORA_RUN=$(uv run python -c 'import uuid; print(uuid.uuid4())')
+export RUST_LORA_RUN
 
 echo "[1/10] Collecting official Rust documentation..."
 uv run python scripts/01_collect_rust_book.py

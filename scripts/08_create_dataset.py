@@ -29,7 +29,9 @@ from lib.config import (
     DEFAULT_DATASETS_DIR,
     DEFAULT_PROCESSED_DIR,
 )
+from lib.corpus import FAMILIES, file_digest, require_coverage, verify_artifacts
 from lib.rust_samples import coding_example, extract_micro_qa_pairs
+from scripts.cache_utils import is_record
 
 BASE_DIR = Path(__file__).parent.parent
 PROCESSED_DIR = BASE_DIR / DEFAULT_PROCESSED_DIR
@@ -46,7 +48,7 @@ def get_cutoff_date() -> str:
     if not cfg_file.exists():
         raise FileNotFoundError(f"Missing required configuration file: {cfg_file}")
     with open(cfg_file) as f:
-        c = yaml.safe_load(f) or {}
+        c: dict[str, Any] = yaml.safe_load(f) or {}
     cutoff = c.get("metadata", {}).get("cutoff_date")
     if not cutoff:
         raise ValueError(f"cutoff_date not found in {cfg_file} under metadata.cutoff_date")
@@ -186,7 +188,10 @@ def _format_rustc_release(
     elif section == "Language":
         instruction = f"What language features, syntax additions, and core compiler semantics were stabilized or changed in Rust {version}?"
         input_text = f"Compiler: rustc\nVersion: {version}\nCategory: Language Features"
-    elif section in ["Stabilized APIs", "Libraries"]:
+    elif section == "Libraries":
+        instruction = f"What library changes were documented in Rust {version}?"
+        input_text = f"Compiler: rustc\nVersion: {version}\nCategory: Libraries"
+    elif section == "Stabilized APIs":
         instruction = (
             f"Which standard library APIs, methods, and traits were stabilized in Rust {version}?"
         )
@@ -229,9 +234,9 @@ def _format_rustsec_advisory(
     library: str, meta: dict[str, Any], cutoff_date: str
 ) -> tuple[str, str, str]:
     adv_id = str(meta.get("advisory_id") or "RUSTSEC-ADVISORY")
-    cves = meta.get("cve_aliases") or []
+    cves: list[str] = meta.get("cve_aliases") or []
     cve_str = ", ".join(cves) if cves else "None"
-    patched = meta.get("patched_versions") or []
+    patched: list[str] = meta.get("patched_versions") or []
     patched_str = ", ".join(patched) if patched else "None"
 
     templates = [
@@ -366,7 +371,7 @@ def _format_general_or_version_prompt(
         inst, inp = _format_version_diff(str(from_ver), str(to_ver), title)
         return inst, inp, True
     # 2. Official rustc release records & blog announcements
-    if source == "official_releases" or library == "rustc":
+    if source == "official_releases" or (library == "rustc" and source != "official_docs"):
         inst, inp = _format_rustc_release(version, title, section, post_type)
         return inst, inp, True
     # 3. Rust Edition Guides (2015, 2018, 2021, 2024)
@@ -403,13 +408,13 @@ def format_alpaca(
     chunk: dict[str, Any], cutoff_date: str
 ) -> tuple[dict[str, str] | None, bool, bool]:
     """Returns (sample, is_version_sample, is_cybersec_sample)."""
-    content = str(chunk.get("content", ""))
-    if len(content) < 50:
-        return None, False, False
+    content = chunk.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Expected nonempty text in processed chunk")
 
     source = str(chunk.get("source_type", ""))
     meta = chunk.get("metadata", {})
-    if not isinstance(meta, dict):
+    if not is_record(meta):
         meta = {}
     library = str(chunk.get("library") or meta.get("crate_name") or meta.get("library") or "Rust")
     version = str(chunk.get("version") or meta.get("version") or "current")
@@ -436,20 +441,37 @@ def format_alpaca(
 
 
 def _extract_all_samples(
-    chunks_file: Path, cutoff_date: str
+    chunks_file: Path, cutoff_date: str, families: tuple[str, ...] = ()
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]], int]:
     general_samples: list[dict[str, str]] = []
     version_samples: list[dict[str, str]] = []
     cybersec_samples: list[dict[str, str]] = []
     total_chunks = 0
 
-    with open(chunks_file) as f:
+    coverage: Counter[str] = Counter()
+    with open(chunks_file, encoding="utf-8") as f:
         for line in tqdm(f, desc="Processing chunks"):
             total_chunks += 1
             chunk: dict[str, Any] = json.loads(line)
             formatted, is_ver, is_cyber = format_alpaca(chunk, cutoff_date)
+            origins = chunk.get("origins") or [
+                {
+                    k: chunk[k]
+                    for k in ("url", "library", "version", "source_type", "title", "collector")
+                    if k in chunk
+                }
+            ]
+            lineage = {
+                "_group": source_group(chunk),
+                "_origins": json.dumps(origins, sort_keys=True),
+                "_aliases": json.dumps(
+                    [source_group({**chunk, "url": o["url"]}) for o in origins if o.get("url")]
+                ),
+            }
             if formatted:
-                formatted["_group"] = source_group(chunk)
+                formatted.update(lineage)
+                formatted["_kind"] = "document"
+                coverage.update({o["collector"] for o in origins if o.get("collector")})
                 formatted["_category"] = (
                     "cybersec" if is_cyber else "version" if is_ver else "general"
                 )
@@ -462,9 +484,7 @@ def _extract_all_samples(
 
             example = coding_example(chunk)
             if example:
-                general_samples.append(
-                    {**example, "_category": "general", "_group": source_group(chunk)}
-                )
+                general_samples.append({**example, "_category": "general", **lineage})
             micro_pairs = extract_micro_qa_pairs(chunk)
             for mp in micro_pairs:
                 version_samples.append(
@@ -472,11 +492,13 @@ def _extract_all_samples(
                         "instruction": mp["instruction"],
                         "input": mp["input"],
                         "output": mp["output"],
-                        "_group": source_group(chunk),
+                        **lineage,
                         "_category": "version",
                     }
                 )
 
+    print("Usable document chunks by collector:", dict(coverage))
+    require_coverage(families, set(coverage))
     # Calibration replicas belong only to training, never to validation.
     cutoff_pairs = generate_cutoff_qa_pairs(cutoff_date)
     for cp in cutoff_pairs:
@@ -537,7 +559,7 @@ def digest(text: str) -> str:
 
 def source_group(chunk: dict[str, Any]) -> str:
     meta = chunk.get("metadata", {})
-    if not isinstance(meta, dict):
+    if not is_record(meta):
         meta = {}
     source = str(chunk.get("source_type") or "unknown")
     library = str(chunk.get("library") or meta.get("library") or meta.get("crate_name") or "")
@@ -580,6 +602,8 @@ def connected_groups(samples: list[dict[str, str]]) -> dict[str, list[dict[str, 
     for sample in samples:
         sample.setdefault("_source_group", sample["_group"])
         group = find(sample["_group"])
+        for alias in json.loads(sample.get("_aliases", "[]")):
+            parents[find(alias)] = find(group)
         for key in (output_key(sample), prompt_key(sample)):
             if key in outputs:
                 parents[find(outputs[key])] = find(group)
@@ -605,7 +629,8 @@ def split_groups(
     totals = Counter(s["_category"] for s in samples if not s.get("_train_only"))
     targets = {category: count * validation_ratio for category, count in totals.items()}
     selected: Counter[str] = Counter()
-    train, val = [], []
+    train: list[dict[str, str]] = []
+    val: list[dict[str, str]] = []
     for group in groups:
         rows = grouped[group]
         counts = Counter(s["_category"] for s in rows)
@@ -645,12 +670,10 @@ def audit_splits(
 def verify_dataset(directory: Path) -> dict[str, int]:
     """Verify published/staged bytes and provenance, not only in-memory records."""
     manifest = json.loads((directory / "split_manifest.json").read_text(encoding="utf-8"))
+    verify_artifacts(directory / "train.jsonl")
     identities: dict[str, dict[str, set[str]]] = {}
     for name in ("train", "val"):
         path = directory / f"{name}.jsonl"
-        with path.open("rb") as f:
-            if hashlib.file_digest(f, "sha256").hexdigest() != manifest["splits"][name]["sha256"]:
-                raise ValueError(f"{name}: dataset checksum mismatch")
         keys: dict[str, set[str]] = {
             "record": set(),
             "output": set(),
@@ -702,7 +725,7 @@ def prompt_key(sample: dict[str, str]) -> str:
 
 
 def sample_counts(rows: list[dict[str, str]]) -> dict[str, dict[str, int]]:
-    counts = {}
+    counts: dict[str, dict[str, int]] = {}
     for category in sorted({s["_category"] for s in rows}):
         subset = [s for s in rows if s["_category"] == category]
         unique = {record_key(s) for s in subset}
@@ -721,10 +744,23 @@ def generate_dataset(
     output_dir: Path,
     cutoff_date: str,
     seed: int = 3407,
+    families: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     RNG.seed(seed)
-    general, version, cybersec, total_chunks = _extract_all_samples(chunks_file, cutoff_date)
+    general, version, cybersec, total_chunks = _extract_all_samples(
+        chunks_file, cutoff_date, families
+    )
     train, val = split_groups(general + version + cybersec)
+    require_coverage(
+        families,
+        {
+            origin["collector"]
+            for row in train
+            if row.get("_kind") == "document"
+            for origin in json.loads(row["_origins"])
+            if origin.get("collector")
+        },
+    )
     general_train = [s for s in train if s["_category"] == "general"]
     version_train = [s for s in train if s["_category"] == "version"]
     cyber_train = [s for s in train if s["_category"] == "cybersec"]
@@ -738,7 +774,8 @@ def generate_dataset(
     with chunks_file.open("rb") as source:
         input_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
     manifest: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "required_collectors": list(families),
         "seed": seed,
         "cutoff_date": cutoff_date,
         "input_sha256": input_sha256,
@@ -766,6 +803,8 @@ def generate_dataset(
                                 "group": row["_group"],
                                 "source_group": row["_source_group"],
                                 "category": row["_category"],
+                                "kind": row.get("_kind", "answer"),
+                                "origins": json.loads(row.get("_origins", "[]")),
                                 "training_only": bool(row.get("_train_only")),
                                 "record_sha256": record_key(row),
                                 "output_sha256": output_key(row),
@@ -778,7 +817,8 @@ def generate_dataset(
                 "groups": len({s["_group"] for s in rows}),
                 "categories": dict(sorted(Counter(s["_category"] for s in rows).items())),
                 "sample_counts": sample_counts(rows),
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "sha256": file_digest(path),
+                "provenance_sha256": file_digest(stage / f"{name}.provenance.jsonl"),
             }
         manifest["actual_validation_fraction"] = len(val) / (len(train) + len(val))
         (stage / "split_manifest.json").write_text(
@@ -818,11 +858,17 @@ def main() -> None:
     parser.add_argument("--chunks-file", type=Path, default=BASE_DIR / DEFAULT_CHUNKS_FILE)
     parser.add_argument("--output-dir", type=Path, default=DATASETS_DIR)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--families", nargs="+", choices=FAMILIES)
     args = parser.parse_args()
     if args.verify_only:
         print(json.dumps(verify_dataset(args.output_dir), indent=2))
     else:
-        generate_dataset(args.chunks_file, args.output_dir, get_cutoff_date(), args.seed)
+        families = args.families or (
+            FAMILIES if args.chunks_file == BASE_DIR / DEFAULT_CHUNKS_FILE else ()
+        )
+        generate_dataset(
+            args.chunks_file, args.output_dir, get_cutoff_date(), args.seed, tuple(families)
+        )
 
 
 if __name__ == "__main__":

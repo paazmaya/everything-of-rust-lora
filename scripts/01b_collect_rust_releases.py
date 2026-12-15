@@ -8,19 +8,25 @@ Collect comprehensive rustc release history and changelogs:
 Outputs to data/raw/rustc_releases/{version}/
 """
 
-import json
 import logging
 import os
 import re
 import sys
 import time
+import tomllib
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import requests
+import yaml
 from packaging.version import InvalidVersion, Version
 from tqdm import tqdm
+
+if __package__:
+    from .cache_utils import is_record, write_json
+else:
+    from cache_utils import is_record, write_json
 
 # Configure logging
 logging.basicConfig(
@@ -39,6 +45,7 @@ BLOG_TREE_URL = (
     "https://api.github.com/repos/rust-lang/blog.rust-lang.org/git/trees/main?recursive=1"
 )
 BLOG_RAW_BASE = "https://raw.githubusercontent.com/rust-lang/blog.rust-lang.org/main/"
+FENCED_BLOCK = r"^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n(?s:.*?)(?:^ {0,3}(?P=fence)[ \t]*$|\Z)"
 
 
 def get_http_headers() -> dict[str, str]:
@@ -87,10 +94,11 @@ def _parse_version_sections(body: str) -> dict[str, str]:
     """Extract named sections from release markdown body."""
     sections: dict[str, str] = {}
     section_pattern = re.compile(
-        r"(?:<a id=\"[^\"]+\"></a>\s*)?(?:###?\s+([A-Za-z0-9 /&_-]+)|^([A-Za-z0-9 /&_-]+)\n[-~]{3,})",
+        FENCED_BLOCK + r"|^(?:<a id=\"[^\"]+\"></a>\s*)?"
+        r"(?:#{1,6}[ \t]+(?P<atx>[^\n]+)|(?P<setext>[A-Za-z0-9][^\n]*)\n[-~]{3,}[ \t]*$)",
         re.MULTILINE,
     )
-    sec_matches = list(section_pattern.finditer(body))
+    sec_matches = [m for m in section_pattern.finditer(body) if not m["fence"]]
     if not sec_matches:
         sections["Details"] = body
         return sections
@@ -101,12 +109,12 @@ def _parse_version_sections(body: str) -> dict[str, str]:
         sections["Overview"] = preamble
 
     for s_idx, s_match in enumerate(sec_matches):
-        title = (s_match.group(1) or s_match.group(2) or "Section").strip()
+        title = re.sub(r"\s+#+$", "", (s_match["atx"] or s_match["setext"]).strip())
         s_start = s_match.end()
         s_end = sec_matches[s_idx + 1].start() if s_idx + 1 < len(sec_matches) else len(body)
         s_text = body[s_start:s_end].strip()
         if s_text:
-            sections[title] = s_text
+            sections[title] = f"{sections[title]}\n\n{s_text}" if title in sections else s_text
 
     return sections
 
@@ -115,9 +123,9 @@ def _extract_single_release(
     match: re.Match[str], next_start: int, content: str
 ) -> dict[str, Any] | None:
     """Extract a release dict from a regex match if it is a valid stable release."""
-    version = match.group(1)
-    release_date = match.group(2).strip()
-    if not is_valid_stable_release(version):
+    version = match["version"]
+    release_date = match["date"].strip()
+    if "-" in version or not is_valid_stable_release(version):
         return None
 
     body = content[match.end() : next_start].strip()
@@ -131,11 +139,14 @@ def _extract_single_release(
 
 def parse_releases_md(content: str) -> list[dict[str, Any]]:
     """Parse RELEASES.md into individual version records."""
+    content = content.replace("\r\n", "\n")
     pattern = re.compile(
-        r"^Version\s+(\d+\.\d+\.\d+)\s*\(([^)]+)\)\s*\n=+",
+        FENCED_BLOCK + r"|^(?P<hashes>#{1,6}[ \t]+)?Version[ \t]+"
+        r"(?P<version>\d+\.\d+\.\d+(?:-[\w.-]+)?)[ \t]*\((?P<date>[^)\n]+)\)[ \t]*"
+        r"(?(hashes)#*$|\n=+[ \t]*$)",
         re.MULTILINE,
     )
-    matches = list(pattern.finditer(content))
+    matches = [m for m in pattern.finditer(content) if not m["fence"]]
     if not matches:
         logger.error("No version sections found in RELEASES.md")
         return []
@@ -160,25 +171,19 @@ def _parse_blog_frontmatter(raw_text: str, norm_v: str) -> tuple[str, str, str]:
     date_str = ""
     content_body = raw_text
 
-    if raw_text.startswith("+++"):
-        parts = raw_text.split("+++", 2)
-        if len(parts) >= 3:
-            frontmatter = parts[1]
-            content_body = parts[2].strip()
-            m_title = re.search(r'title\s*=\s*"([^"]+)"', frontmatter)
-            if m_title:
-                title = m_title.group(1)
-            m_date = re.search(r'path\s*=\s*"(\d{4}/\d{2}/\d{2})', frontmatter)
-            if m_date:
-                date_str = m_date.group(1).replace("/", "-")
-    elif raw_text.startswith("---"):
-        parts = raw_text.split("---", 2)
-        if len(parts) >= 3:
-            frontmatter = parts[1]
-            content_body = parts[2].strip()
-            m_title = re.search(r'title:\s*["\']?([^"\']+)["\']?', frontmatter)
-            if m_title:
-                title = m_title.group(1)
+    match = re.match(r"^(\+\+\+|---)[ \t]*\r?\n(.*?)^\1[ \t]*\r?$", raw_text, re.M | re.S)
+    if match:
+        try:
+            load = tomllib.loads if match[1] == "+++" else yaml.safe_load
+            metadata = load(match[2])
+        except (tomllib.TOMLDecodeError, yaml.YAMLError):
+            return title, date_str, content_body
+        if is_record(metadata):
+            content_body = raw_text[match.end() :].strip()
+            title = str(metadata.get("title") or title)
+            date = str(metadata.get("date") or metadata.get("path") or "")
+            if date_match := re.search(r"\d{4}[-/]\d{2}[-/]\d{2}", date):
+                date_str = date_match[0].replace("/", "-")
 
     return title, date_str, content_body
 
@@ -221,6 +226,7 @@ def fetch_blog_announcements(headers: dict[str, str]) -> dict[str, dict[str, Any
         try:
             resp = requests.get(raw_url, headers={"User-Agent": USER_AGENT}, timeout=30)
             if resp.status_code != 200:
+                logger.warning("Release announcement %s: HTTP %s", path, resp.status_code)
                 continue
 
             title, date_str, content_body = _parse_blog_frontmatter(resp.text, norm_v)
@@ -232,9 +238,14 @@ def fetch_blog_announcements(headers: dict[str, str]) -> dict[str, dict[str, Any
                 "url": f"https://blog.rust-lang.org/{path.replace('content/', '').replace('.md', '.html')}",
             }
             time.sleep(0.05)
-        except Exception as e:
+        except (requests.RequestException, ValueError) as e:
             logger.warning(f"Error fetching blog post for {norm_v} ({path}): {e}")
 
+    logger.info(
+        "Release announcements: %d fetched, %d failed",
+        len(announcements),
+        len(post_paths) - len(announcements),
+    )
     return announcements
 
 
@@ -246,13 +257,12 @@ def build_consecutive_diff_summary(
     curr_v = curr_release["version"]
 
     curr_sections = curr_release.get("sections", {})
-    language_changes = curr_sections.get("Language", "")
-    compiler_changes = curr_sections.get("Compiler", "")
-    lib_changes = curr_sections.get("Stabilized APIs", "") or curr_sections.get("Libraries", "")
-    compat_notes = curr_sections.get("Compatibility Notes", "") or curr_sections.get(
-        "Compatibility notes", ""
+    lib_changes = "\n\n".join(
+        body for title, body in curr_sections.items() if title in {"Libraries", "Stabilized APIs"}
     )
-    cargo_changes = curr_sections.get("Cargo", "")
+    compat_notes = "\n\n".join(
+        body for title, body in curr_sections.items() if title.casefold() == "compatibility notes"
+    )
 
     summary_lines = [
         f"# Rust {prev_v} to {curr_v} Upgrade and Migration Summary",
@@ -261,18 +271,8 @@ def build_consecutive_diff_summary(
         "",
     ]
 
-    if language_changes:
-        summary_lines.append(f"## Language Changes in {curr_v}\n{language_changes}\n")
-    if lib_changes:
-        summary_lines.append(f"## Stabilized APIs & Library Additions in {curr_v}\n{lib_changes}\n")
-    if compiler_changes:
-        summary_lines.append(f"## Compiler & Tooling Updates in {curr_v}\n{compiler_changes}\n")
-    if cargo_changes:
-        summary_lines.append(f"## Cargo Changes in {curr_v}\n{cargo_changes}\n")
-    if compat_notes:
-        summary_lines.append(
-            f"## Compatibility Notes & Potential Breaking Changes\n{compat_notes}\n"
-        )
+    for title, body in curr_sections.items():
+        summary_lines.append(f"## {title}\n{body}\n")
 
     diff_content = "\n".join(summary_lines)
 
@@ -281,7 +281,7 @@ def build_consecutive_diff_summary(
         "from_version": prev_v,
         "to_version": curr_v,
         "content": diff_content,
-        "language_changes": language_changes,
+        "language_changes": curr_sections.get("Language", ""),
         "lib_changes": lib_changes,
         "compat_notes": compat_notes,
     }
@@ -300,7 +300,9 @@ def main() -> None:
     releases = parse_releases_md(resp.text)
     logger.info(f"Parsed {len(releases)} stable releases >= 1.0.0.")
 
-    latest_version = releases[-1]["version"] if releases else "1.0.0"
+    if not releases:
+        raise ValueError("No stable releases parsed from RELEASES.md")
+    latest_version = releases[-1]["version"]
 
     # Fetch blog release announcements
     blog_posts = fetch_blog_announcements(headers)
@@ -319,37 +321,36 @@ def main() -> None:
 
         # 1. Save RELEASES.md technical release record
         rel_json_path = target_dir / f"releases_md_{v}.json"
-        with open(rel_json_path, "w") as f:
-            json.dump(
-                {
-                    "source": "rustc_releases",
-                    "source_type": "official_releases",
+        write_json(
+            rel_json_path,
+            {
+                "source": "rustc_releases",
+                "source_type": "official_releases",
+                "library": "rustc",
+                "version": v,
+                "version_type": "semver",
+                "previous_version": rel.get("previous_version"),
+                "release_date": rel["release_date"],
+                "is_latest": is_latest,
+                "is_changelog": True,
+                "url": f"https://github.com/rust-lang/rust/blob/master/RELEASES.md#version-{v.replace('.', '')}",
+                "title": f"Rust {v} Technical Release Notes",
+                "content": rel["content"],
+                "sections": rel["sections"],
+                "metadata": {
                     "library": "rustc",
                     "version": v,
-                    "version_type": "semver",
                     "previous_version": rel.get("previous_version"),
                     "release_date": rel["release_date"],
-                    "is_latest": is_latest,
                     "is_changelog": True,
-                    "url": f"https://github.com/rust-lang/rust/blob/master/RELEASES.md#version-{v.replace('.', '')}",
-                    "title": f"Rust {v} Technical Release Notes",
-                    "content": rel["content"],
-                    "sections": rel["sections"],
-                    "metadata": {
-                        "library": "rustc",
-                        "version": v,
-                        "previous_version": rel.get("previous_version"),
-                        "release_date": rel["release_date"],
-                        "is_changelog": True,
-                        "is_latest": is_latest,
-                        "source": "rustc_releases",
-                        "version_type": "semver",
-                    },
-                    "collected_at": datetime.now().isoformat(),
+                    "is_latest": is_latest,
+                    "source": "rustc_releases",
+                    "version_type": "semver",
                 },
-                f,
-                indent=2,
-            )
+                "collected_at": datetime.now().isoformat(),
+            },
+            "official_releases",
+        )
         saved_count += 1
 
         # Track .0 releases for minor diffs (e.g. 1.80.0, 1.81.0)
@@ -360,36 +361,35 @@ def main() -> None:
         if v in blog_posts:
             bp = blog_posts[v]
             bp_json_path = target_dir / f"blog_announcement_{v}.json"
-            with open(bp_json_path, "w") as f:
-                json.dump(
-                    {
-                        "source": "rustc_releases",
-                        "source_type": "official_releases",
+            write_json(
+                bp_json_path,
+                {
+                    "source": "rustc_releases",
+                    "source_type": "official_releases",
+                    "library": "rustc",
+                    "version": v,
+                    "version_type": "semver",
+                    "previous_version": rel.get("previous_version"),
+                    "is_latest": is_latest,
+                    "is_changelog": True,
+                    "url": bp["url"],
+                    "title": bp["title"],
+                    "content": bp["content"],
+                    "metadata": {
                         "library": "rustc",
                         "version": v,
-                        "version_type": "semver",
-                        "previous_version": rel.get("previous_version"),
-                        "is_latest": is_latest,
-                        "is_changelog": True,
-                        "url": bp["url"],
                         "title": bp["title"],
-                        "content": bp["content"],
-                        "metadata": {
-                            "library": "rustc",
-                            "version": v,
-                            "title": bp["title"],
-                            "date": bp["date"],
-                            "source": "rustc_releases",
-                            "is_changelog": True,
-                            "is_latest": is_latest,
-                            "post_type": "release_announcement",
-                            "version_type": "semver",
-                        },
-                        "collected_at": datetime.now().isoformat(),
+                        "date": bp["date"],
+                        "source": "rustc_releases",
+                        "is_changelog": True,
+                        "is_latest": is_latest,
+                        "post_type": "release_announcement",
+                        "version_type": "semver",
                     },
-                    f,
-                    indent=2,
-                )
+                    "collected_at": datetime.now().isoformat(),
+                },
+                "official_releases",
+            )
             saved_count += 1
 
     # 3. Generate and save consecutive minor version diffs (1.N-1.0 -> 1.N.0)
@@ -402,36 +402,35 @@ def main() -> None:
         diff_data = build_consecutive_diff_summary(minor_releases[prev_v], minor_releases[curr_v])
         diff_path = OUTPUT_DIR / curr_v / f"diff_{prev_v}_to_{curr_v}.json"
 
-        with open(diff_path, "w") as f:
-            json.dump(
-                {
-                    "source": "rustc_releases",
-                    "source_type": "official_releases",
+        write_json(
+            diff_path,
+            {
+                "source": "rustc_releases",
+                "source_type": "official_releases",
+                "library": "rustc",
+                "version": curr_v,
+                "version_type": "semver",
+                "from_version": prev_v,
+                "to_version": curr_v,
+                "is_latest": (curr_v == latest_version),
+                "is_changelog": True,
+                "url": f"https://doc.rust-lang.org/nightly/releases.html#version-{curr_v.replace('.', '')}",
+                "title": diff_data["title"],
+                "content": diff_data["content"],
+                "metadata": {
                     "library": "rustc",
                     "version": curr_v,
-                    "version_type": "semver",
                     "from_version": prev_v,
                     "to_version": curr_v,
-                    "is_latest": (curr_v == latest_version),
+                    "is_migration_guide": True,
                     "is_changelog": True,
-                    "url": f"https://doc.rust-lang.org/nightly/releases.html#version-{curr_v.replace('.', '')}",
-                    "title": diff_data["title"],
-                    "content": diff_data["content"],
-                    "metadata": {
-                        "library": "rustc",
-                        "version": curr_v,
-                        "from_version": prev_v,
-                        "to_version": curr_v,
-                        "is_migration_guide": True,
-                        "is_changelog": True,
-                        "source": "rustc_releases",
-                        "version_type": "semver",
-                    },
-                    "collected_at": datetime.now().isoformat(),
+                    "source": "rustc_releases",
+                    "version_type": "semver",
                 },
-                f,
-                indent=2,
-            )
+                "collected_at": datetime.now().isoformat(),
+            },
+            "official_releases",
+        )
         diff_count += 1
 
     logger.info(

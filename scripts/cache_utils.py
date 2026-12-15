@@ -8,15 +8,39 @@ Supports checkpoint/resume for resilient collection.
 
 import json
 import logging
+import os
+import tempfile
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard, cast
 
 import requests
 
 # Configure logging for data collection
 logger = logging.getLogger("rust_lora.cache")
+
+
+def is_record(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict) and all(
+        isinstance(key, str) for key in cast(dict[object, object], value)
+    )
+
+
+def is_array(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def write_json(path: Path, record: dict[str, Any], family: str | None = None) -> None:
+    """Publish only complete records, on the same filesystem as the destination."""
+    if family:
+        record = {**record, "collector": family, "collection_run": os.getenv("RUST_LORA_RUN")}
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, mode="w", encoding="utf-8", delete_on_close=False
+    ) as stream:
+        json.dump(record, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        stream.close()
+        Path(stream.name).replace(path)
 
 
 class CacheMetadata:
@@ -36,14 +60,14 @@ class CacheMetadata:
             try:
                 with open(self.cache_file) as f:
                     return json.load(f)
-            except Exception:
+            except (OSError, ValueError) as exc:
+                logger.warning("Ignoring unreadable fetch metadata %s: %s", self.cache_file, exc)
                 return {}
         return {}
 
     def _save(self) -> None:
         """Save cache metadata to disk."""
-        with open(self.cache_file, "w") as f:
-            json.dump(self.metadata, f, indent=2)
+        write_json(self.cache_file, self.metadata)
 
     def get(self, url: str) -> dict[str, str] | None:
         """Get cached metadata for a URL."""
@@ -107,7 +131,8 @@ class CollectionCheckpoint:
             try:
                 with open(self.checkpoint_file) as f:
                     return json.load(f)
-            except Exception:
+            except (OSError, ValueError) as exc:
+                logger.warning("Ignoring unreadable checkpoint %s: %s", self.checkpoint_file, exc)
                 return {"processed_urls": set(), "last_run": None}
         return {"processed_urls": set(), "last_run": None}
 
@@ -119,8 +144,7 @@ class CollectionCheckpoint:
             "last_run": self.checkpoint.get("last_run"),
             "checkpoint_time": datetime.now().isoformat(),
         }
-        with open(self.checkpoint_file, "w") as f:
-            json.dump(data, f, indent=2)
+        write_json(self.checkpoint_file, data)
 
     def is_processed(self, url: str) -> bool:
         """Check if URL has been processed."""
@@ -129,11 +153,9 @@ class CollectionCheckpoint:
 
     def mark_processed(self, url: str) -> None:
         """Mark URL as processed."""
-        if "processed_urls" not in self.checkpoint or not isinstance(
-            self.checkpoint["processed_urls"], set
-        ):
-            self.checkpoint["processed_urls"] = set(self.checkpoint.get("processed_urls", []))
-        self.checkpoint["processed_urls"].add(url)
+        processed = set[str](self.checkpoint.get("processed_urls", []))
+        processed.add(url)
+        self.checkpoint["processed_urls"] = processed
         self._save()
 
     def get_stats(self) -> dict[str, Any]:
@@ -157,17 +179,19 @@ class CachedSession:
         self.error_count: int = 0
         self.errors: list[dict[str, str]] = []  # Track errors for reporting
 
-    def get(self, url: str, **kwargs: Any) -> requests.Response | None:
+    def get(self, url: str, *, refresh: bool = False, **kwargs: Any) -> requests.Response | None:
         """
         Fetch URL with conditional request support.
         Returns None if content hasn't changed (304 Not Modified).
         Returns response if content was fetched or 200 OK.
         Logs errors with full context for debugging.
         """
-        cached = self.cache.get(url)
+        # A validator alone cannot replay page links or recover missing parsed output.
+        refresh = refresh or bool(os.getenv("RUST_LORA_RUN") or os.getenv("RUST_LORA_REFRESH"))
+        cached = None if refresh else self.cache.get(url)
 
         # Add conditional headers if we have them cached
-        headers = kwargs.pop("headers", {})
+        headers = dict(kwargs.pop("headers", {}) or {})
         if cached:
             if cached.get("etag"):
                 headers["If-None-Match"] = cached["etag"]
@@ -209,7 +233,7 @@ class CachedSession:
             self.error_count += 1
             self.errors.append({"url": url, "error": error_msg})
             return None
-        except Exception as e:
+        except requests.RequestException as e:
             error_msg = f"Error fetching {url}: {type(e).__name__}: {str(e)}"
             logger.warning(error_msg)
             self.error_count += 1

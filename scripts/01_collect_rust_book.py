@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import hashlib
-import json
 import logging
 import re
 import sys
@@ -10,11 +9,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, urldefrag, urljoin, urlparse
 
-import html2text
 import requests
 import yaml
 from bs4 import BeautifulSoup
-from cache_utils import CachedSession
+from cache_utils import CachedSession, write_json
+from html_utils import page_title, to_markdown
 
 # Configure logging
 logging.basicConfig(
@@ -54,9 +53,6 @@ class RustDocCollector:
         session = requests.Session()
         session.headers.update({"User-Agent": "RustLoRA/1.0"})
         self.session: CachedSession = CachedSession(session)
-        self.h2t = html2text.HTML2Text()
-        self.h2t.ignore_images = True
-        self.h2t.body_width = 0
         self.visited: set[str] = set()
 
         # Load official documentation sources
@@ -79,29 +75,28 @@ class RustDocCollector:
         target_dir.mkdir(parents=True, exist_ok=True)
         h = hashlib.sha256(f"{source}:{version}:{url}:{content}".encode()).hexdigest()[:16]
         safe_title = re.sub(r"[^\w\s-]", "", title).strip()[:50].replace(" ", "_")
-        with open(target_dir / f"{safe_title}_{h}.json", "w") as f:
-            json.dump(
-                {
+        write_json(
+            target_dir / f"{safe_title}_{h}.json",
+            {
+                "source": source,
+                "source_type": "official_docs",
+                "library": source,
+                "version": version,
+                "version_type": version_type,
+                "is_latest": (version in ["current", "2024"]),
+                "url": url,
+                "title": title,
+                "content": content,
+                "metadata": {
+                    **metadata,
                     "source": source,
-                    "source_type": "official_docs",
-                    "library": source,
                     "version": version,
                     "version_type": version_type,
-                    "is_latest": (version in ["current", "2024"]),
-                    "url": url,
-                    "title": title,
-                    "content": content,
-                    "metadata": {
-                        **metadata,
-                        "source": source,
-                        "version": version,
-                        "version_type": version_type,
-                    },
-                    "collected_at": datetime.now().isoformat(),
                 },
-                f,
-                indent=2,
-            )
+                "collected_at": datetime.now().isoformat(),
+            },
+            "official_docs",
+        )
 
     def count_output_files(self, out_dir: Path) -> int:
         if not out_dir.exists():
@@ -127,10 +122,6 @@ class RustDocCollector:
         # Skip repetitive low-level architecture intrinsics (15,000+ pages)
         if "/arch/" in parsed_url.path:
             return False
-        # Skip trivial single-item declaration subpages
-        filename = parsed_url.path.rsplit("/", 1)[-1]
-        if any(filename.startswith(p) for p in ["constant.", "type."]):
-            return False
         return parsed_url.path.endswith((".html", "/"))
 
     def _process_page_content(
@@ -138,17 +129,13 @@ class RustDocCollector:
     ) -> None:
         """Extract and save page content if valid."""
         main = soup.find("main") or soup.find("div", class_="content")
-        if not main or len(main.text) <= 200:
+        if not main:
             return
-        h1_tag = main.find("h1") or soup.find("h1")
-        if h1_tag is not None:
-            for btn in h1_tag.find_all(class_=lambda c: bool(c and "copy" in c)):
-                btn.decompose()
-            title = h1_tag.get_text(strip=True) or "Untitled"
-        else:
-            title = "Untitled"
+        md = to_markdown(main)
+        if not md:
+            return
+        title = page_title(main, "Untitled")
         version, version_type = extract_doc_version(normalized_url, soup)
-        md = self.h2t.handle(str(main))
         self._save(
             source_name,
             normalized_url,
@@ -218,7 +205,7 @@ class RustDocCollector:
                 r = self.session.get(current_url, timeout=30)
                 if not r:
                     continue
-                s = BeautifulSoup(r.text, "lxml")
+                s = BeautifulSoup(r.content, "lxml")
                 self._process_page_content(s, current_url, source_name, out_dir)
                 for next_url in self._extract_linked_urls(s, current_url, base_domain, base_path):
                     if next_url not in self.visited and next_url not in enqueued:

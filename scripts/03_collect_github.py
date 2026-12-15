@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import base64
 import hashlib
-import json
 import logging
 import os
 import re
@@ -12,7 +11,7 @@ from pathlib import Path
 
 import requests
 import yaml
-from cache_utils import CachedSession
+from cache_utils import CachedSession, is_array, is_record, write_json
 from tqdm import tqdm
 
 # Configure logging
@@ -36,20 +35,25 @@ def split_changelog(content: str) -> list[tuple[str, str]]:
     # 0.5.0
     """
     header_pattern = re.compile(
-        r"^(#{1,3})\s+\[?v?(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9.]+)?)\b[^\n]*$",
-        re.MULTILINE,
+        r"^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n(?s:.*?)(?:^ {0,3}(?P=fence)[ \t]*\r?$|\Z)"
+        r"|^(?P<hashes>#{1,6}[ \t]+)?(?:version[ \t]+)?\[?v?"
+        r"(?P<version>\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?|unreleased)"
+        r"\b[^\n]*(?(hashes)$|\n[-=]+[ \t]*\r?$)",
+        re.MULTILINE | re.IGNORECASE,
     )
-    matches = list(header_pattern.finditer(content))
+    matches = [m for m in header_pattern.finditer(content) if not m["fence"]]
     if not matches:
         return []
 
     sections: list[tuple[str, str]] = []
     for i, match in enumerate(matches):
-        ver = match.group(2)
+        ver = match["version"]
+        if ver.lower() == "unreleased":
+            continue
         start_idx = match.start()
         end_idx = matches[i + 1].start() if i + 1 < len(matches) else len(content)
         sec_content = content[start_idx:end_idx].strip()
-        if len(sec_content) > 40:
+        if content[match.end() : end_idx].strip():
             sections.append((ver, sec_content))
     return sections
 
@@ -141,7 +145,7 @@ class GitHubCollector:
             self._check_auth_response(r)
             if r and r.status_code == 200:
                 data = r.json()
-                if isinstance(data, list) and len(data) > 0:
+                if is_array(data) and data and is_record(data[0]):
                     tag = data[0].get("name")
                     if tag:
                         return str(tag)
@@ -186,32 +190,36 @@ class GitHubCollector:
         for sec_ver, sec_content in sections:
             sec_dir = self.output_base / "github" / repo_slug / sec_ver
             sec_dir.mkdir(parents=True, exist_ok=True)
-            sec_h = hashlib.sha256(f"{repo}:{sec_ver}:{sec_content}".encode()).hexdigest()[:16]
-            with open(sec_dir / f"CHANGELOG_v{sec_ver}_{sec_h}.json", "w") as f:
-                json.dump(
-                    {
-                        "source": "github",
-                        "source_type": "github_repo",
-                        "library": library_name,
+            source = repo if fname == "CHANGELOG.md" else f"{repo}:{fname}"
+            sec_h = hashlib.sha256(f"{source}:{sec_ver}:{sec_content}".encode()).hexdigest()[:16]
+            write_json(
+                sec_dir / f"CHANGELOG_v{sec_ver}_{sec_h}.json",
+                {
+                    "source": "github",
+                    "source_type": "github_repo",
+                    "library": library_name,
+                    "repo": repo,
+                    "version": sec_ver,
+                    "version_type": "semver",
+                    "is_changelog": True,
+                    "is_latest": (sec_ver == latest_version),
+                    "url": f"https://github.com/{repo}/blob/{tag}/{fname}",
+                    "title": f"{repo}: {Path(fname).stem} v{sec_ver}",
+                    "content": sec_content,
+                    "metadata": {
                         "repo": repo,
+                        "file": fname,
+                        "library": library_name,
                         "version": sec_ver,
-                        "version_type": "semver",
-                        "is_latest": (sec_ver == latest_version),
-                        "url": f"https://github.com/{repo}/blob/{tag}/{fname}",
-                        "title": f"{repo}: CHANGELOG v{sec_ver}",
-                        "content": sec_content,
-                        "metadata": {
-                            "repo": repo,
-                            "file": fname,
-                            "library": library_name,
-                            "version": sec_ver,
-                            "is_changelog_section": True,
-                        },
-                        "collected_at": datetime.now().isoformat(),
+                        "tag": tag,
+                        "is_latest": sec_ver == latest_version,
+                        "is_changelog": True,
+                        "is_changelog_section": True,
                     },
-                    f,
-                    indent=2,
-                )
+                    "collected_at": datetime.now().isoformat(),
+                },
+                "github",
+            )
 
     def _save_repo_doc(
         self,
@@ -225,44 +233,42 @@ class GitHubCollector:
         out_dir: Path,
     ) -> None:
         h = hashlib.sha256(f"{repo}:{version}:{fname}:{content}".encode()).hexdigest()[:16]
-        with open(out_dir / f"{label}_{h}.json", "w") as f:
-            json.dump(
-                {
-                    "source": "github",
-                    "source_type": "github_repo",
-                    "library": library_name,
+        write_json(
+            out_dir / f"{label}_{h}.json",
+            {
+                "source": "github",
+                "source_type": "github_repo",
+                "library": library_name,
+                "repo": repo,
+                "version": version,
+                "version_type": "branch" if tag in {"main", "HEAD"} else "git_tag",
+                "is_changelog": label in {"CHANGELOG", "RELEASES"},
+                "is_latest": True,
+                "url": f"https://github.com/{repo}/blob/{tag}/{fname}",
+                "title": f"{repo}: {label}",
+                "content": content,
+                "metadata": {
                     "repo": repo,
+                    "file": fname,
+                    "library": library_name,
                     "version": version,
-                    "version_type": "git_tag" if tag != "main" else "branch",
+                    "tag": tag,
                     "is_latest": True,
-                    "url": f"https://github.com/{repo}/blob/{tag}/{fname}",
-                    "title": f"{repo}: {label}",
-                    "content": content,
-                    "metadata": {
-                        "repo": repo,
-                        "file": fname,
-                        "library": library_name,
-                        "version": version,
-                        "tag": tag,
-                        "is_latest": True,
-                    },
-                    "collected_at": datetime.now().isoformat(),
                 },
-                f,
-                indent=2,
-            )
+                "collected_at": datetime.now().isoformat(),
+            },
+            "github",
+        )
 
     def collect_repo(self, repo: str) -> None:
         library_name = self.repo_to_name.get(repo, repo.split("/")[-1])
         tag, version = self._resolve_repo_version(repo)
         repo_slug = repo.replace("/", "_")
 
-        out_dir = self.output_base / "github" / repo_slug / version
-        out_dir.mkdir(parents=True, exist_ok=True)
-
         files_to_collect = [
             ("README.md", "README"),
             ("CHANGELOG.md", "CHANGELOG"),
+            ("RELEASES.md", "RELEASES"),
             ("CONTRIBUTING.md", "CONTRIBUTING"),
             ("ARCHITECTURE.md", "ARCHITECTURE"),
             ("DESIGN.md", "DESIGN"),
@@ -273,17 +279,21 @@ class GitHubCollector:
 
         for fname, label in files_to_collect:
             try:
-                content = self.get_file(repo, fname, ref=tag if tag != "main" else None)
+                file_ref, file_version = tag, version
+                content = self.get_file(repo, fname, ref=tag)
                 if not content:
                     content = self.get_file(repo, fname)
+                    file_ref = file_version = "HEAD"
 
-                if content and len(content) > 200:
-                    if label == "CHANGELOG":
+                if content and content.strip():
+                    out_dir = self.output_base / "github" / repo_slug / file_version
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    if label in {"CHANGELOG", "RELEASES"}:
                         self._save_changelog_sections(
-                            repo, repo_slug, library_name, content, tag, fname, version
+                            repo, repo_slug, library_name, content, file_ref, fname, version
                         )
                     self._save_repo_doc(
-                        repo, library_name, version, tag, fname, label, content, out_dir
+                        repo, library_name, file_version, file_ref, fname, label, content, out_dir
                     )
                 elif not content:
                     logger.debug(f"File not found or empty: {repo}/{fname}")

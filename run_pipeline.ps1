@@ -13,6 +13,9 @@ if (-not $env:GITHUB_TOKEN) {
 }
 
 Write-Host "`nGITHUB_TOKEN found. Proceeding with pipeline.`n" -ForegroundColor Green
+$previousRun = $env:RUST_LORA_RUN
+$env:RUST_LORA_RUN = [guid]::NewGuid().ToString()
+try {
 
 Write-Host "`n[1/10] Collecting official Rust documentation..." -ForegroundColor Green
 uv run python scripts/01_collect_rust_book.py
@@ -53,6 +56,9 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "`n[10/10] Creating Training Dataset..." -ForegroundColor Green
 uv run python scripts/08_create_dataset.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    $env:RUST_LORA_RUN = $previousRun
+}
 
 Write-Host "`n========================================" -ForegroundColor Cyan
 Write-Host " Data Pipeline Complete!" -ForegroundColor Cyan

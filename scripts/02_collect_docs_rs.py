@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import hashlib
 import io
-import json
 import logging
 import re
 import sys
@@ -11,13 +10,13 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urldefrag, urljoin
+from urllib.parse import urldefrag, urljoin, urlsplit
 
-import html2text
 import requests
 import yaml
 from bs4 import BeautifulSoup
-from cache_utils import CachedSession
+from cache_utils import CachedSession, is_array, write_json
+from html_utils import rustdoc_page
 from tqdm import tqdm
 
 # Configure logging
@@ -42,9 +41,6 @@ class DocsRsCollector:
         session = requests.Session()
         session.headers.update({"User-Agent": USER_AGENT})
         self.session = CachedSession(session)
-        self.h2t = html2text.HTML2Text()
-        self.h2t.ignore_images = True
-        self.h2t.body_width = 0
         with open(CONFIG_DIR / "libraries.yaml") as f:
             self.config = yaml.safe_load(f)
         # Load all crates from flat array
@@ -95,16 +91,8 @@ class DocsRsCollector:
 
         return "latest"
 
-    def _clean_title(self, h1_tag: Any, fallback: str) -> str:
-        """Extract clean text from h1 tag without copy buttons."""
-        if h1_tag is None:
-            return fallback
-        for btn in h1_tag.find_all(class_="copy-path"):
-            btn.decompose()
-        return h1_tag.get_text(strip=True) or fallback
-
     def _is_useful_doc_path(self, path: str) -> bool:
-        """Filter out source views, assets, trivial constants/types, and secondary target duplicates."""
+        """Filter out source views, assets and secondary target duplicates."""
         if not path.endswith(HTML_EXT):
             return False
         # Filter source code views
@@ -120,10 +108,6 @@ class DocsRsCollector:
             first_segment,
         ):
             return False
-        # Filter trivial single-item declaration subpages
-        base = path.split("/")[-1]
-        if any(base.startswith(p) for p in ["constant.", "type.", "primitive."]):
-            return False
         return True
 
     def _extract_doc_links(
@@ -132,19 +116,12 @@ class DocsRsCollector:
         """Extract all documentation links from crate index for specific version."""
         links: set[str] = set()
         for link in soup.find_all("a", href=True):
-            href = str(link.get("href", ""))
-            if HTML_EXT in href and "#" not in href:
-                base_name = href.split("/")[-1]
-                if any(base_name.startswith(p) for p in ["constant.", "type.", "primitive."]):
-                    continue
+            href = urldefrag(str(link.get("href", "")))[0]
+            if self._is_useful_doc_path(href):
                 full_url = urljoin(base_url, href)
-                full_url = urldefrag(full_url)[0]
                 # Ensure the link stays within this crate and version namespace
-                if (
-                    f"/{name}/{version}/" in full_url
-                    or (version == "latest" and f"/{name}/latest/" in full_url)
-                    or (f"/{name}/" in full_url and HTML_EXT in full_url)
-                ):
+                parsed = urlsplit(full_url)
+                if parsed.hostname == "docs.rs" and parsed.path.startswith(f"/{name}/{version}/"):
                     links.add(full_url)
         return links
 
@@ -179,8 +156,7 @@ class DocsRsCollector:
             },
             "collected_at": datetime.now().isoformat(),
         }
-        with open(out_dir / f"{h}.json", "w") as f:
-            json.dump(doc, f, indent=2)
+        write_json(out_dir / f"{h}.json", doc, "docs_rs")
         return doc
 
     def _parse_and_save_zip_entry(
@@ -194,14 +170,10 @@ class DocsRsCollector:
         target_out_dir: Path,
     ) -> dict[str, Any] | None:
         """Parse a single HTML file from zip and save if valid."""
-        raw = z.read(entry_name).decode("utf-8", errors="replace")
+        raw = z.read(entry_name).decode("utf-8")
         s = BeautifulSoup(raw, "lxml")
-        main = s.find("div", class_="docblock") or s.find("main")
-        if not main or len(main.text) <= 200:
-            return None
-        title = self._clean_title(s.find("h1"), name)
-        md = self.h2t.handle(str(main))
-        if len(md) <= 200:
+        title, md = rustdoc_page(s, name)
+        if not md:
             return None
         entry_url = f"https://docs.rs/{name}/{resolved_version}/{entry_name}"
         return self._save_doc(
@@ -225,12 +197,13 @@ class DocsRsCollector:
         """Download and extract documentation directly from docs.rs ZIP archive."""
         url = f"https://docs.rs/crate/{name}/{version}/download"
         try:
-            r = self.session.session.get(
+            r = self.session.get(
                 url,
                 headers={"User-Agent": USER_AGENT},
                 timeout=45,
+                refresh=True,
             )
-            if r.status_code != 200 or len(r.content) < 500:
+            if not r or r.status_code != 200:
                 return None
 
             # Extract exact version from Content-Disposition if available
@@ -260,16 +233,16 @@ class DocsRsCollector:
                         )
                         if doc:
                             docs.append(doc)
-                    except Exception as e:
-                        logger.debug(f"Error parsing zip entry {entry_name}: {e}")
+                    except (ValueError, zipfile.BadZipFile) as e:
+                        logger.warning(f"Error parsing zip entry {entry_name}: {e}")
 
             if docs:
                 logger.info(
                     f"Successfully extracted {len(docs)} docs from docs.rs ZIP for {name} ({resolved_version})"
                 )
                 return docs
-        except Exception as e:
-            logger.debug(f"Zip download failed for {name} ({version}): {e}")
+        except (requests.RequestException, zipfile.BadZipFile) as e:
+            logger.warning(f"Zip download failed for {name} ({version}): {e}")
 
         return None
 
@@ -286,12 +259,13 @@ class DocsRsCollector:
             return []
         url = f"https://static.crates.io/crates/{name}/{name}-{resolved_version}.crate"
         try:
-            r = self.session.session.get(
+            r = self.session.get(
                 url,
                 headers={"User-Agent": USER_AGENT},
                 timeout=30,
+                refresh=True,
             )
-            if r.status_code != 200:
+            if not r or r.status_code != 200:
                 return []
 
             target_out_dir = self.output_base / "docs_rs" / name / resolved_version
@@ -300,12 +274,16 @@ class DocsRsCollector:
 
             with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:gz") as tar:
                 for member in tar.getmembers():
-                    if member.name.endswith(".md"):
+                    if member.isfile() and member.name.lower().endswith(".md"):
                         f = tar.extractfile(member)
                         if f:
-                            content = f.read().decode("utf-8", errors="replace")
-                            if len(content) > 200:
-                                fname = member.name.split("/")[-1]
+                            try:
+                                content = f.read().decode("utf-8")
+                            except UnicodeDecodeError as exc:
+                                logger.warning("Invalid UTF-8 in %s: %s", member.name, exc)
+                                continue
+                            if content.strip():
+                                fname = member.name.removeprefix(f"{name}-{resolved_version}/")
                                 title = f"{name}: {fname}"
                                 file_url = (
                                     f"https://crates.io/crates/{name}/{resolved_version}#{fname}"
@@ -326,8 +304,8 @@ class DocsRsCollector:
                     f"Fallback extracted {len(docs)} markdown files from .crate package for {name} ({resolved_version})"
                 )
             return docs
-        except Exception as e:
-            logger.debug(f"Tarball fallback failed for {name}: {e}")
+        except (requests.RequestException, tarfile.TarError) as e:
+            logger.warning(f"Tarball fallback failed for {name}: {e}")
             return []
 
     def _process_doc_link(
@@ -346,13 +324,9 @@ class DocsRsCollector:
         r = self.session.get(link, timeout=30)
         if not r:
             return None
-        s = BeautifulSoup(r.text, "lxml")
-        main = s.find("div", class_="docblock") or s.find("main")
-        if not main or len(main.text) <= 200:
-            return None
-        title = self._clean_title(s.find("h1"), name)
-        md = self.h2t.handle(str(main))
-        if len(md) <= 200:
+        s = BeautifulSoup(r.content, "lxml")
+        title, md = rustdoc_page(s, name)
+        if not md:
             return None
         return self._save_doc(
             name=name,
@@ -377,7 +351,7 @@ class DocsRsCollector:
                 resp = self.session.get(url, timeout=30)
                 if resp and resp.status_code == 200:
                     final_url = getattr(resp, "url", url)
-                    return BeautifulSoup(resp.text, "lxml"), final_url
+                    return BeautifulSoup(resp.content, "lxml"), final_url
             except Exception as e:
                 logger.debug(f"Failed fetching {url}: {e}")
 
@@ -398,8 +372,16 @@ class DocsRsCollector:
             soup, base_url = self._fetch_crate_index(name, version)
             if not soup:
                 return docs
+            title, content = rustdoc_page(soup, name)
+            if content:
+                docs.append(
+                    self._save_doc(
+                        name, version, is_latest, base_url, title, content, crate, out_dir
+                    )
+                )
             links = self._extract_doc_links(soup, name, version, base_url)
-            for link in tqdm(links, desc=f"{name}@{version}", leave=False):
+            links.discard(urljoin(base_url, "index.html"))
+            for link in tqdm(sorted(links), desc=f"{name}@{version}", leave=False):
                 try:
                     doc = self._process_doc_link(link, crate, name, version, is_latest, out_dir)
                     if doc:
@@ -439,7 +421,7 @@ class DocsRsCollector:
     def collect_crate(self, crate: dict[str, Any]) -> list[dict[str, Any]]:
         name = str(crate["name"])
         configured_versions = crate.get("versions")
-        if configured_versions and isinstance(configured_versions, list):
+        if configured_versions and is_array(configured_versions):
             docs: list[dict[str, Any]] = []
             for idx, ver in enumerate(configured_versions):
                 is_latest = idx == len(configured_versions) - 1

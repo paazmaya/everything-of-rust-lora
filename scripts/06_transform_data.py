@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
+import argparse
 import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -11,6 +15,8 @@ import tiktoken
 from tqdm import tqdm
 
 from lib.config import DEFAULT_CHUNKS_FILE, DEFAULT_PROCESSED_DIR, DEFAULT_RAW_DIR
+from lib.corpus import FAMILIES, require_coverage
+from scripts.cache_utils import is_record
 
 # Configure logging
 logging.basicConfig(
@@ -51,13 +57,24 @@ def _resolve_source_type(dir_name: str) -> str:
     return dir_name
 
 
+def family_for(source_type: str) -> str:
+    return "blogs" if source_type == "best_practices" else source_type
+
+
+def document_text(doc: dict[str, Any]) -> str:
+    if doc.get("content"):
+        return doc["content"]
+    return "\n\n".join(filter(None, (doc.get("question_body"), doc.get("answer_body"))))
+
+
 class DataTransformer:
     def __init__(self):
         self.output_dir = PROCESSED_DIR
         self.output_dir.mkdir(parents=True, exist_ok=True)
         try:
             self.tokenizer = tiktoken.get_encoding("cl100k_base")
-        except Exception:
+        except (OSError, ValueError) as exc:
+            logger.warning("Using approximate token counts: %s", exc)
             self.tokenizer = None
 
         # Patterns indicative of pure marketing/splash pages with no actual documentation
@@ -74,13 +91,14 @@ class DataTransformer:
         self.skipped_low_quality: int = 0
         self.skipped_invalid: int = 0
         self.valid_chunks: int = 0
+        self.counts: dict[str, Counter[str]] = {}
 
     def count_tokens(self, text: str) -> int:
-        return len(self.tokenizer.encode(text)) if self.tokenizer else len(text) // 4
+        return len(self.tokenizer.encode_ordinary(text)) if self.tokenizer else len(text) // 4
 
     def clean(self, text: str) -> str:
         text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
-        return re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text.strip("\r\n")
 
     def has_boilerplate(self, text: str) -> bool:
         """Check if text contains boilerplate patterns indicating low-quality content."""
@@ -122,10 +140,20 @@ class DataTransformer:
         self, doc_data: dict[str, Any], source_type: str | None = None
     ) -> tuple[bool, str | None]:
         """Validate content and return (is_valid, skip_reason)."""
-        content = self.clean(
-            doc_data.get("content", "")
-            or doc_data.get("question_body", "") + doc_data.get("answer_body", "")
-        )
+        for field in ("source", "url"):
+            if not isinstance(doc_data.get(field), str) or not doc_data[field].strip():
+                self.skipped_invalid += 1
+                return False, f"missing_{field}"
+        if not isinstance(doc_data.get("metadata", {}), dict):
+            self.skipped_invalid += 1
+            return False, "invalid_metadata"
+        if any(
+            not isinstance(doc_data.get(field, ""), str)
+            for field in ("content", "question_body", "answer_body")
+        ):
+            self.skipped_invalid += 1
+            return False, "invalid_text"
+        content = self.clean(document_text(doc_data))
 
         effective_source_type = doc_data.get("source_type") or source_type
         is_exempt_doc = (
@@ -154,20 +182,23 @@ class DataTransformer:
             or bool(doc_data.get("metadata", {}).get("is_changelog"))
         )
 
-        # Check minimum length
-        min_len = 80
-        if len(content) < min_len:
+        if re.fullmatch(
+            r"(?:#+\s*)?(?:404(?: not found)?|page not found|access denied|bad gateway|internal server error)[.!]?",
+            content.strip(),
+            re.IGNORECASE,
+        ):
+            self.skipped_invalid += 1
+            return False, "error_page"
+        if not re.search(r"\w", content) or (
+            len(content.strip()) < 80
+            and not re.search(
+                r"```|`[^`]+`|\b(?:fn|struct|enum|trait|impl|type|const|static|mod|use|pub)\b",
+                content,
+            )
+            and len(re.findall(r"\w+", content)) < 3
+        ):
             self.skipped_too_short += 1
             return False, "content_too_short"
-
-        # Check for required fields
-        if "source" not in doc_data:
-            self.skipped_invalid += 1
-            return False, "missing_source"
-
-        if "url" not in doc_data:
-            self.skipped_invalid += 1
-            return False, "missing_url"
 
         # Check for boilerplate and navigation on non-exempt documents
         if not is_exempt_doc:
@@ -193,7 +224,7 @@ class DataTransformer:
         self, doc: dict[str, Any], source_type: str, fp: Path
     ) -> tuple[str, str, str, bool, str, str, dict[str, Any]]:
         meta = doc.get("metadata", {})
-        if not isinstance(meta, dict):
+        if not is_record(meta):
             meta = {}
 
         # Library / Source name
@@ -239,12 +270,12 @@ class DataTransformer:
         section_chunks: list[dict[str, Any]] = []
         for sec_title, sec_content in sections.items():
             clean_sec = self.clean(sec_content)
-            if len(clean_sec) < 80:
+            if not clean_sec.strip():
                 continue
             sec_full_title = f"Rust {version} - {sec_title}"
             comp_key = f"{source_type}:{library}:{version}:{sec_full_title}:{clean_sec}"
             chunk_hash = hashlib.sha256(comp_key.encode()).hexdigest()[:20]
-            sec_meta = {
+            sec_meta: dict[str, Any] = {
                 **meta,
                 "library": library,
                 "version": version,
@@ -283,6 +314,23 @@ class DataTransformer:
         library, version, version_type, is_latest, title, url, meta = self._extract_chunk_identity(
             doc, effective_source_type, fp
         )
+        meta = {
+            **meta,
+            **{
+                k: doc[k]
+                for k in (
+                    "collected_at",
+                    "release_date",
+                    "published",
+                    "cutoff_date",
+                    "previous_version",
+                    "from_version",
+                    "to_version",
+                    "post_type",
+                )
+                if k in doc
+            },
+        }
 
         is_changelog = bool(
             doc.get("is_changelog")
@@ -295,11 +343,7 @@ class DataTransformer:
 
         chunks: list[dict[str, Any]] = []
         sections = doc.get("sections")
-        if (
-            isinstance(sections, dict)
-            and len(sections) > 1
-            and effective_source_type == "official_releases"
-        ):
+        if is_record(sections) and sections and effective_source_type == "official_releases":
             chunks.extend(
                 self._build_section_chunks(
                     sections,
@@ -313,9 +357,7 @@ class DataTransformer:
                 )
             )
 
-        content = self.clean(
-            doc.get("content", "") or doc.get("question_body", "") + doc.get("answer_body", "")
-        )
+        content = self.clean(document_text(doc))
         comp_key = f"{effective_source_type}:{library}:{version}:{title}:{content}"
         chunk_hash = hashlib.sha256(comp_key.encode()).hexdigest()[:20]
         cutoff_date = doc.get("cutoff_date") or meta.get("cutoff_date")
@@ -353,35 +395,61 @@ class DataTransformer:
         chunks: list[dict[str, Any]] = []
         if not dir_path.exists():
             return chunks
-        for fp in tqdm(list(dir_path.rglob("*.json")), desc=source_type, leave=False):
+        counts = self.counts.setdefault(dir_path.name, Counter())
+        run = os.getenv("RUST_LORA_RUN")
+        for fp in tqdm(sorted(dir_path.rglob("*.json")), desc=source_type, leave=False):
             try:
-                with open(fp) as f:
-                    doc: dict[str, Any] = json.load(f)
-
+                with open(fp, encoding="utf-8") as f:
+                    doc: object = json.load(f)
+                if not is_record(doc):
+                    raise ValueError("Expected a JSON object")
+                if run and doc.get("collection_run") != run:
+                    counts["previous_run"] += 1
+                    continue
                 is_valid, skip_reason = self.validate_content(doc, source_type=source_type)
                 if not is_valid:
+                    counts[str(skip_reason)] += 1
                     logger.debug(f"Skipped {fp.name}: {skip_reason}")
                     continue
 
-                chunks.extend(self._build_doc_chunk(doc, source_type, fp))
-            except json.JSONDecodeError as e:
-                logger.warning(f"Invalid JSON in {fp}: {e}")
-                self.skipped_invalid += 1
-            except Exception as e:
+                family = family_for(source_type)
+                if doc.get("collector", family) != family:
+                    raise ValueError(f"Unexpected collector for {dir_path.name}")
+                for chunk in self._build_doc_chunk(doc, source_type, fp):
+                    chunk["collector"] = family
+                    chunk["origins"] = [
+                        {
+                            "collector": family,
+                            "source": doc["source"],
+                            "url": doc["url"],
+                            "library": chunk["library"],
+                            "version": chunk["version"],
+                            "title": chunk["title"],
+                            "raw_file": str(fp.relative_to(dir_path.parent)),
+                            "collected_at": doc.get("collected_at"),
+                            "collection_run": doc.get("collection_run"),
+                        }
+                    ]
+                    chunks.append(chunk)
+                counts["accepted"] += 1
+            except (ValueError, TypeError, KeyError) as e:
+                counts["invalid"] += 1
                 logger.warning(f"Error processing {fp}: {type(e).__name__}: {e}")
                 self.skipped_invalid += 1
         return chunks
 
-    def run_all(self) -> None:
+    def run_all(self, families: tuple[str, ...] = FAMILIES) -> None:
         print("Transforming data...")
 
         raw_dirs = sorted(
             [p for p in RAW_DIR.iterdir() if p.is_dir() and not p.name.startswith(".")]
         )
         sources = [(p.name, _resolve_source_type(p.name)) for p in raw_dirs]
-        all_chunks = []
-        source_summary = []
+        all_chunks: list[dict[str, Any]] = []
+        source_summary: list[tuple[str, str, int, int]] = []
         for raw_subdir, source_type in sources:
+            if family_for(source_type) not in families:
+                continue
             raw_path = RAW_DIR / raw_subdir
             raw_count = self.count_json_files(raw_path)
             if raw_count == 0:
@@ -397,12 +465,24 @@ class DataTransformer:
             )
 
         # Deduplicate using composite version-aware hash
-        seen = set()
-        unique = [c for c in all_chunks if not (c["hash"] in seen or seen.add(c["hash"]))]
-
-        with open(BASE_DIR / DEFAULT_CHUNKS_FILE, "w") as f:
+        seen: dict[str, dict[str, Any]] = {}
+        for chunk in all_chunks:
+            original = seen.setdefault(chunk["hash"], chunk)
+            if original is not chunk:
+                original["origins"].extend(chunk["origins"])
+                directory = Path(chunk["origins"][0]["raw_file"]).parts[0]
+                self.counts[directory]["duplicate_chunks"] += 1
+        unique = list(seen.values())
+        print("Source outcomes:", json.dumps(self.counts, sort_keys=True))
+        require_coverage(families, {c["collector"] for c in all_chunks})
+        target = BASE_DIR / DEFAULT_CHUNKS_FILE
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, mode="w", encoding="utf-8", delete_on_close=False
+        ) as f:
             for c in unique:
-                f.write(json.dumps(c) + "\n")
+                f.write(json.dumps(c, ensure_ascii=False, allow_nan=False) + "\n")
+            f.close()
+            Path(f.name).replace(target)
 
         total_raw = sum(raw_count for _, _, raw_count, _ in source_summary)
         total_chunks = len(all_chunks)
@@ -432,4 +512,6 @@ class DataTransformer:
 
 
 if __name__ == "__main__":
-    DataTransformer().run_all()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--families", nargs="+", choices=FAMILIES, default=FAMILIES)
+    DataTransformer().run_all(tuple(parser.parse_args().families))

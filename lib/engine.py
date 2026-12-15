@@ -10,16 +10,19 @@ import os
 import sys
 import warnings
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Protocol, cast
 
 import torch
 from transformers import TrainingArguments
+from transformers.trainer_utils import TrainOutput
 from trl.trainer.sft_trainer import SFTTrainer
 
 from .checkpoint_benchmark import CheckpointBenchmarkCallback, PromptFormatter
 from .config import TrainingConfig
-from .dataset import format_chatml_prompts, load_and_prepare_dataset
+from .corpus import verify_artifacts
+from .dataset import check_training_lengths, format_chatml_prompts, load_and_prepare_dataset
 from .validation import run_preflight_checks
 
 # Suppress known upstream third-party deprecation warnings
@@ -31,10 +34,29 @@ warnings.filterwarnings("ignore", message=r".*torch_dtype.*is deprecated.*", cat
 
 DEFAULT_ENGINE_LOGGER = "rust_lora.engine"
 
-try:
-    _SFT_INIT_PARAMS = set(inspect.signature(SFTTrainer.__init__).parameters.keys())
-except (ValueError, TypeError):  # pragma: no cover
-    _SFT_INIT_PARAMS = {"processing_class", "tokenizer"}
+
+class _PretrainedFactory[T](Protocol):
+    def from_pretrained(self, path: str, /, **kwargs: Any) -> T: ...
+
+
+class _Trainable(Protocol):
+    def train(self, *, resume_from_checkpoint: str | None = None) -> TrainOutput: ...
+
+
+def _peft_bias(value: str) -> Literal["none", "all", "lora_only"]:
+    if value not in ("none", "all", "lora_only"):
+        raise ValueError(f"Invalid LoRA bias: {value}")
+    return value
+
+
+def _trainer_parameters() -> set[str]:
+    try:
+        return set(inspect.signature(SFTTrainer).parameters)
+    except (ValueError, TypeError):  # pragma: no cover
+        return {"processing_class", "tokenizer"}
+
+
+_SFT_INIT_PARAMS = _trainer_parameters()
 
 
 def setup_logging(name: str = "rust_lora", verbose: bool = False) -> logging.Logger:
@@ -65,8 +87,8 @@ def patch_caching_allocator_warmup() -> None:
     try:
         import transformers.modeling_utils as mu
 
-        if hasattr(mu, "caching_allocator_warmup"):
-            orig_warmup = mu.caching_allocator_warmup
+        orig_warmup = getattr(mu, "caching_allocator_warmup", None)
+        if orig_warmup is not None:
             if not getattr(orig_warmup, "_is_safe_patched", False):
 
                 def safe_caching_allocator_warmup(
@@ -180,7 +202,7 @@ def rematerialize_meta_adapters(
     target_device = device if device is not None else _get_default_target_device()
 
     fixed_count = 0
-    for _name, module in model.named_modules():
+    for _, module in model.named_modules():
         fixed_count += _rematerialize_module_if_needed(module, target_device, dtype)
 
     return fixed_count
@@ -235,7 +257,7 @@ def save_training_metadata(
     logger: logging.Logger | None = None,
 ) -> str:
     """Save training metadata manifest for artifact tracking."""
-    manifest = {
+    manifest: dict[str, Any] = {
         "timestamp": datetime.now().isoformat(),
         "model_path": config.model_path,
         "model_family": config.model_family,
@@ -311,7 +333,7 @@ def load_model_and_tokenizer(
 
     if can_try_unsloth:
         try:
-            from unsloth import FastLanguageModel
+            FastLanguageModel = import_module("unsloth").FastLanguageModel
 
             log.info(f"Loading model via Unsloth FastLanguageModel: {config.model_path}")
             model, tokenizer = FastLanguageModel.from_pretrained(
@@ -347,7 +369,12 @@ def load_model_and_tokenizer(
 
     # Attempt 2: Standard Transformers + PEFT fallback
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import (
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        PreTrainedModel,
+        PreTrainedTokenizerBase,
+    )
 
     log.info(
         f"Loading tokenizer from {config.model_path} (trust_remote_code={config.trust_remote_code})..."
@@ -356,11 +383,14 @@ def load_model_and_tokenizer(
         "trust_remote_code": config.trust_remote_code,
         "fix_mistral_regex": False,
     }
+    load_tokenizer = cast(
+        _PretrainedFactory[PreTrainedTokenizerBase], AutoTokenizer
+    ).from_pretrained
     try:
-        tokenizer = AutoTokenizer.from_pretrained(config.model_path, **tokenizer_kwargs)
+        tokenizer = load_tokenizer(config.model_path, **tokenizer_kwargs)
     except TypeError:
         tokenizer_kwargs.pop("fix_mistral_regex", None)
-        tokenizer = AutoTokenizer.from_pretrained(config.model_path, **tokenizer_kwargs)
+        tokenizer = load_tokenizer(config.model_path, **tokenizer_kwargs)
 
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -388,11 +418,13 @@ def load_model_and_tokenizer(
 
     patch_caching_allocator_warmup()
     log.info(f"Loading base model via AutoModelForCausalLM from {config.model_path}...")
-    model = AutoModelForCausalLM.from_pretrained(config.model_path, **model_kwargs)
+    load_model = cast(_PretrainedFactory[PreTrainedModel], AutoModelForCausalLM).from_pretrained
+    model = load_model(config.model_path, **model_kwargs)
 
     if getattr(config, "gradient_checkpointing", False):
-        if hasattr(model, "gradient_checkpointing_enable"):
-            model.gradient_checkpointing_enable()
+        enable_checkpointing = getattr(model, "gradient_checkpointing_enable", None)
+        if enable_checkpointing is not None:
+            enable_checkpointing()
             log.info("Enabled gradient checkpointing for memory optimization.")
 
     peft_config = LoraConfig(
@@ -400,7 +432,7 @@ def load_model_and_tokenizer(
         lora_alpha=config.lora_alpha,
         target_modules=config.target_modules,
         lora_dropout=config.lora_dropout,
-        bias=config.lora_bias,
+        bias=_peft_bias(config.lora_bias),
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, peft_config)
@@ -449,7 +481,7 @@ def build_training_arguments(
     }
 
     try:
-        from trl import SFTConfig
+        from trl.trainer.sft_config import SFTConfig
 
         return SFTConfig(
             dataset_text_field="text",
@@ -520,6 +552,7 @@ def execute_training_pipeline(
     log = logger or logging.getLogger(f"rust_lora.{family_slug}")
 
     # 1. Preflight validation
+    verify_artifacts(Path(config.data_file))
     if not run_preflight_checks(config, min_vram_gb=min_vram_gb, logger=log, allow_mps=allow_mps):
         log.warning("Preflight checks reported issues; proceeding with caution.")
 
@@ -556,6 +589,9 @@ def run_sft_training(
 ) -> None:
     """Run supervised fine-tuning using SFTTrainer and save trained weights."""
     log = logger or logging.getLogger(DEFAULT_ENGINE_LOGGER)
+    dataset = check_training_lengths(
+        dataset, tokenizer, config.max_seq_length, config.data_file, prompt_formatter_fn
+    )
     create_output_directories(
         config.output_dir, config.checkpoint_dir or f"{config.output_dir}/checkpoints", logger=log
     )
@@ -623,11 +659,12 @@ def run_sft_training(
     )
 
     start_time = datetime.now()
+    train = cast(_Trainable, trainer).train
     if resume_target:
         log.info(f"Resuming from checkpoint: {resume_target}")
-        trainer_stats = trainer.train(resume_from_checkpoint=resume_target)
+        trainer_stats = train(resume_from_checkpoint=resume_target)
     else:
-        trainer_stats = trainer.train()
+        trainer_stats = train()
     duration = datetime.now() - start_time
 
     log.info("=" * 80)

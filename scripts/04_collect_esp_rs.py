@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import hashlib
-import json
 import logging
 import re
 import sys
@@ -10,11 +9,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, urldefrag, urljoin, urlparse
 
-import html2text
 import requests
 import yaml
 from bs4 import BeautifulSoup
-from cache_utils import CachedSession
+from cache_utils import CachedSession, write_json
+from html_utils import page_title, to_markdown
 
 # Configure logging
 logging.basicConfig(
@@ -34,8 +33,6 @@ class ESPCollector:
         session = requests.Session()
         session.headers.update({"User-Agent": "RustLoRA/1.0"})
         self.session = CachedSession(session)
-        self.h2t = html2text.HTML2Text()
-        self.h2t.ignore_images = True
         self.visited: set[str] = set()
 
         # Load embedded documentation sources
@@ -86,42 +83,39 @@ class ESPCollector:
     def _save_page_content(self, soup: BeautifulSoup, normalized_url: str, out_rel: str) -> None:
         """Extract and save page content if valid."""
         main = self._extract_main_content(soup)
-        if not main or len(main.text) <= 200:
+        if not main:
             return
-        title = soup.find("h1")
-        if title is not None:
-            title_text = title.get_text(strip=True)
-        else:
-            title_text = "esp-rs documentation"
+        md = to_markdown(main)
+        if not md:
+            return
+        title_text = page_title(main, "esp-rs documentation")
         version = self._extract_version(normalized_url)
-        md = self.h2t.handle(str(main))
         h = hashlib.sha256(
             f"esp_rs:{out_rel}:{version}:{normalized_url}:{md}".encode()
         ).hexdigest()[:16]
         out_dir = self.output_base / out_rel / version
         out_dir.mkdir(parents=True, exist_ok=True)
-        with open(out_dir / f"{h}.json", "w") as f:
-            json.dump(
-                {
-                    "source": "esp_rs",
-                    "source_type": "official_docs",
+        write_json(
+            out_dir / f"{h}.json",
+            {
+                "source": "esp_rs",
+                "source_type": "official_docs",
+                "library": "esp-rs",
+                "version": version,
+                "version_type": "doc_version",
+                "is_latest": (version == "current"),
+                "url": normalized_url,
+                "title": title_text,
+                "content": md,
+                "metadata": {
+                    "section": out_rel,
                     "library": "esp-rs",
                     "version": version,
-                    "version_type": "doc_version",
-                    "is_latest": (version == "current"),
-                    "url": normalized_url,
-                    "title": title_text,
-                    "content": md,
-                    "metadata": {
-                        "section": out_rel,
-                        "library": "esp-rs",
-                        "version": version,
-                    },
-                    "collected_at": datetime.now().isoformat(),
                 },
-                f,
-                indent=2,
-            )
+                "collected_at": datetime.now().isoformat(),
+            },
+            "esp_rs",
+        )
 
     def _extract_linked_urls_esp(
         self,
@@ -175,7 +169,7 @@ class ESPCollector:
                 r = self.session.get(current_url, timeout=30)
                 if not r:
                     continue
-                s = BeautifulSoup(r.text, "lxml")
+                s = BeautifulSoup(r.content, "lxml")
                 self._save_page_content(s, current_url, out_rel)
                 for next_url in self._extract_linked_urls_esp(
                     s, current_url, base_domain, base_path
@@ -197,36 +191,36 @@ class ESPCollector:
         version: str,
         out_dir: Path,
     ) -> str | None:
-        """Render and save a single chapter if it meets length requirements."""
-        chunk = "".join(str(e) for e in elements)
-        md = self.h2t.handle(chunk).strip()
-        if len(md) <= 200:
+        """Render and save a nonempty chapter."""
+        chunk = BeautifulSoup("", "lxml").new_tag("main")
+        chunk.extend(elements)
+        md = to_markdown(chunk)
+        if not md:
             return None
         h = hashlib.sha256(f"esp_rs:{out_rel}:{version}:{title}:{md}".encode()).hexdigest()[:16]
         file_path = out_dir / f"{h}.json"
-        with open(file_path, "w") as f:
-            json.dump(
-                {
-                    "source": "esp_rs",
-                    "source_type": "official_docs",
+        write_json(
+            file_path,
+            {
+                "source": "esp_rs",
+                "source_type": "official_docs",
+                "library": "esp-rs",
+                "version": version,
+                "version_type": "doc_version",
+                "is_latest": (version == "current"),
+                "url": print_url,
+                "title": title,
+                "content": md,
+                "metadata": {
+                    "section": out_rel,
                     "library": "esp-rs",
                     "version": version,
-                    "version_type": "doc_version",
-                    "is_latest": (version == "current"),
-                    "url": print_url,
-                    "title": title,
-                    "content": md,
-                    "metadata": {
-                        "section": out_rel,
-                        "library": "esp-rs",
-                        "version": version,
-                        "chapter": title,
-                    },
-                    "collected_at": datetime.now().isoformat(),
+                    "chapter": title,
                 },
-                f,
-                indent=2,
-            )
+                "collected_at": datetime.now().isoformat(),
+            },
+            "esp_rs",
+        )
         return str(file_path)
 
     def _group_chapters_by_h1(self, main: Any) -> list[tuple[str, list[Any]]]:
@@ -236,22 +230,21 @@ class ESPCollector:
         current_elements: list[Any] = []
 
         for child in main.children:
-            if not getattr(child, "name", None):
-                continue
             if child.name == "h1":
-                if current_title and current_elements:
+                if current_title:
                     chapters.append((current_title, current_elements))
-                current_title = child.get_text(strip=True)
-                current_elements = [child]
-            elif current_title:
-                current_elements.append(child)
+                    current_elements = []
+                current_title = " ".join(child.get_text().split()) or "esp-rs documentation"
+            current_elements.append(child)
 
         if current_title and current_elements:
             chapters.append((current_title, current_elements))
 
         return chapters
 
-    def _split_and_save_print_html(self, html_text: str, print_url: str, out_rel: str) -> list[str]:
+    def _split_and_save_print_html(
+        self, html_text: str | bytes, print_url: str, out_rel: str
+    ) -> list[str]:
         """Extract individual chapters from a single mdBook print.html page."""
         soup = BeautifulSoup(html_text, "lxml")
         main = soup.find("main") or soup.find("div", class_="content")
@@ -276,7 +269,7 @@ class ESPCollector:
         try:
             r = self.session.get(print_url, timeout=30)
             if r and r.status_code == 200:
-                saved = self._split_and_save_print_html(r.text, print_url, out_rel)
+                saved = self._split_and_save_print_html(r.content, print_url, out_rel)
                 if saved:
                     logger.info(f"Extracted {len(saved)} chapters from print.html for {out_rel}")
                     return True
