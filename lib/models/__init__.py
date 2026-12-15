@@ -12,7 +12,7 @@ from ..cli import apply_args_to_config, build_arg_parser, build_resume_epilog, r
 from ..config import TrainingConfig
 from ..dataset import format_alpaca_prompts, format_chatml_prompts
 from ..engine import execute_training_pipeline, setup_logging
-from . import alodlm, granite, k2_horizon, nemotron3_nano, qwen
+from . import alodlm, granite, k2_horizon, nanbeige, nemotron3_nano, qwen
 
 MAC = sys.platform == "darwin"
 CUDA_PROFILE = "rtx4070" if sys.platform == "win32" else "rtx3090_4090"
@@ -105,6 +105,23 @@ MODELS = {
         k2_horizon.HARDWARE_PROFILES,
         CUDA_PROFILE,
         k2_horizon.format_k2_prompts,
+    ),
+    "nanbeige4.3-3B": Model(
+        TrainingConfig(
+            "Nanbeige/Nanbeige4.3-3B",
+            "Nanbeige",
+            "3B",
+            output_dir="models/nanbeige4_3_3b_rust_lora",
+            target_modules=nanbeige.NANBEIGE_TARGET_MODULES,
+            trust_remote_code=True,
+            gradient_checkpointing=True,
+            save_steps=25 if MAC else 50,
+        ),
+        nanbeige.HARDWARE_PROFILES,
+        "mac_48gb" if MAC else "rtx4070",
+        memory=8 if MAC else 12,
+        allow_mps=True,
+        formatter=nanbeige.format_nanbeige_prompts,
     ),
     "alodlm-8B": Model(
         TrainingConfig(

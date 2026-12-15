@@ -9,9 +9,9 @@ Supports three export targets:
 2. `adapter`: Packages the standalone LoRA checkpoint with complete tokenizer assets,
    `chat_template.jinja`, and an Unsloth Studio adapter manifest for direct loading
    into Unsloth Studio side-by-side with the base model.
-3. `gguf`: Merges and exports directly to GGUF format via Unsloth's native
-   `FastLanguageModel.save_pretrained_gguf` engine, ensuring the chat template and
-   special tokens are embedded into the GGUF header.
+3. `gguf`: Merges in full precision, converts with pinned llama.cpp's native
+   architecture converter, quantizes, validates required metadata, and creates
+   one portable GGUF plus Ollama and Hugging Face model metadata.
 
 Usage Examples:
     # 1. Export merged Hugging Face model for Unsloth Studio
@@ -28,10 +28,11 @@ Usage Examples:
 
     # 3. Export quantized GGUF (Q4_K_M) for Unsloth Studio
     uv run python scripts/11_export_unsloth.py \
-        --model models/qwen3_8_27b_rust_lora \
-        --base Qwen/Qwen3.8-27B \
+        --model models/nanbeige4_3_3b_rust_lora \
+        --base Nanbeige/Nanbeige4.3-3B \
         --mode gguf \
-        --quant q4_k_m
+        --quant q4_k_m \
+        --llama-cpp-dir external/llama.cpp
 """
 
 import argparse
@@ -44,6 +45,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import yaml
+
+from scripts.gguf_export import DEFAULT_LLAMA_CPP_DIR, export_gguf, merge_lora_to_hf
 
 logging.basicConfig(
     level=logging.INFO,
@@ -120,6 +123,19 @@ CHAT_TEMPLATES: dict[str, str] = {
         "{{- '<|im_start|>assistant\\n<think>\\n' }}"
         "{%- endif %}"
     ),
+    "nanbeige": (
+        "{%- for message in messages %}"
+        "{{- '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n' }}"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}"
+        "{{- '<|im_start|>assistant\\n' }}"
+        "{%- if enable_thinking is not defined or enable_thinking %}"
+        "{{- '<think>\\n' }}"
+        "{%- else %}"
+        "{{- '<think>\\n\\n</think>\\n\\n' }}"
+        "{%- endif %}"
+        "{%- endif %}"
+    ),
 }
 
 DEFAULT_STOP_TOKENS: dict[str, list[str]] = {
@@ -128,10 +144,19 @@ DEFAULT_STOP_TOKENS: dict[str, list[str]] = {
     "nemotron": [TOKEN_IM_END, "<extra_id_1>", "<extra_id_2>"],
     "qwen": [TOKEN_IM_END, TOKEN_ENDOFTEXT],
     "qwen3_8": [TOKEN_IM_END, TOKEN_ENDOFTEXT, "<|im_start|>"],
+    "nanbeige": [TOKEN_IM_END, TOKEN_ENDOFTEXT, "<|im_start|>"],
 }
 
 # Unsloth-optimized default generation configurations per architectural family
 FAMILY_GENERATION_CONFIGS: dict[str, dict[str, Any]] = {
+    "generic": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "repetition_penalty": 1.0,
+        "max_new_tokens": 8192,
+        "stop_strings": [],
+        "notes": "Generic defaults; verify the source model card before long-form serving.",
+    },
     "granite": {
         "temperature": 0.0,
         "top_p": 1.0,
@@ -184,22 +209,18 @@ FAMILY_GENERATION_CONFIGS: dict[str, dict[str, Any]] = {
         "stop_strings": [TOKEN_IM_END, TOKEN_ENDOFTEXT, "<|im_start|>"],
         "notes": "Hybrid thinking architecture with MTP speculative decoding and reasoning_effort control.",
     },
+    "nanbeige": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "repetition_penalty": 1.0,
+        "enable_thinking": True,
+        "max_new_tokens": 8192,
+        "stop_strings": [TOKEN_IM_END, TOKEN_ENDOFTEXT, "<|im_start|>"],
+        "notes": "Looped Nanbeige transformer; the upstream template controls thinking mode.",
+    },
 }
-
-# Unsloth Dynamic 3.0 / 2.0 quantization profiles
-DYNAMIC_QUANT_PRESETS = [
-    "ud_q4_k_xl",
-    "ud_q3_k_xl",
-    "ud_q2_k_xl",
-    "ud_iq2_s",
-    "ud_iq1_s",
-    "q4_k_m",
-    "q5_k_m",
-    "q8_0",
-    "f16",
-    "bf16",
-]
-
 
 def get_cutoff_date() -> str:
     """Read knowledge cutoff date from config/cybersec.yaml."""
@@ -226,11 +247,13 @@ def detect_family(model_hint: str) -> str:
         return "k2_horizon"
     if "nemotron" in hint or "nemo" in hint:
         return "nemotron"
+    if "nanbeige" in hint:
+        return "nanbeige"
     if "3.8" in hint or "qwen3.8" in hint or "27b" in hint:
         return "qwen3_8"
     if "qwen" in hint:
         return "qwen"
-    return "qwen"
+    return "generic"
 
 
 def create_unsloth_model_card(
@@ -252,7 +275,7 @@ def create_unsloth_model_card(
     if quant_method:
         tags.append("gguf")
 
-    family_cfg = FAMILY_GENERATION_CONFIGS.get(family, FAMILY_GENERATION_CONFIGS["qwen"])
+    family_cfg = FAMILY_GENERATION_CONFIGS.get(family, FAMILY_GENERATION_CONFIGS["generic"])
 
     runtime_guidance = ""
     if family == "qwen3_8":
@@ -295,13 +318,20 @@ def create_unsloth_model_card(
 - **Deterministic Sampling:** Granite instruction models excel with zero-temperature greedy generation:
   `temperature=0.0, top_k=0, top_p=1.0`
 - **Native Context Window:** 131,072 tokens."""
+    elif family == "nanbeige":
+        runtime_guidance = """### Nanbeige 4.3 3B Specific Optimizations
+- **Native Loop Graph:** The GGUF must retain `general.architecture=nanbeige`, `nanbeige.num_loops=2`,
+  and the shared-weight loop norm. Do not relabel or unroll it as Llama.
+- **Thinking Toggle:** The embedded upstream template supports
+  `--chat-template-kwargs '{"enable_thinking":false}'` for fast non-thinking mode.
+- **Tool Calling:** `<tool_call>` XML and `<tool_response>` handling remain embedded in the
+  tokenizer template."""
 
     readme_content = f"""---
 base_model: {base_model}
 library_name: {"peft" if is_adapter else "transformers"}
 tags:
 {yaml.dump(tags, default_flow_style=False).strip()}
-license: apache-2.0
 pipeline_tag: text-generation
 ---
 
@@ -316,7 +346,7 @@ RustSec advisory triage, and living-off-the-land (LOTL) cybersecurity concepts.
 - **Model Family:** `{family}`
 - **Knowledge Cutoff:** `{cutoff_date}`
 - **Format:** `{"Standalone LoRA Adapter" if is_adapter else "Merged Model"}`
-- **Unsloth Studio Compatibility:** Full (includes `chat_template.jinja` & generation configs)
+- **Unsloth Studio Compatibility:** Requires a backend with native `{family}` architecture support
 - **Default Sampling:** `temperature={family_cfg.get("temperature", 0.6)}, top_p={family_cfg.get("top_p", 0.95)}`
 
 {runtime_guidance}
@@ -329,7 +359,7 @@ RustSec advisory triage, and living-off-the-land (LOTL) cybersecurity concepts.
    unsloth studio
    ```
 2. In the Model Browser, point to this directory:
-   `{output_dir.resolve().as_posix()}`
+   the downloaded directory containing this README and GGUF
 3. The embedded `chat_template.jinja` and special tokens will be loaded automatically.
 
 ## System Prompt
@@ -350,6 +380,16 @@ def ensure_chat_template(output_dir: Path, family: str, base_model_path: str | N
     if target_jinja.exists():
         return
 
+    tokenizer_config_path = output_dir / "tokenizer_config.json"
+    if tokenizer_config_path.exists():
+        with tokenizer_config_path.open(encoding="utf-8") as stream:
+            tokenizer_config = json.load(stream)
+        tokenizer_template = tokenizer_config.get("chat_template")
+        if isinstance(tokenizer_template, str) and tokenizer_template.strip():
+            target_jinja.write_text(tokenizer_template, encoding="utf-8")
+            logger.info(f"Extracted chat template from {tokenizer_config_path}")
+            return
+
     # Check if base model has chat_template.jinja
     if base_model_path and os.path.isdir(base_model_path):
         base_jinja = Path(base_model_path) / "chat_template.jinja"
@@ -359,7 +399,12 @@ def ensure_chat_template(output_dir: Path, family: str, base_model_path: str | N
             return
 
     # Fallback to family-specific default template
-    template_str = CHAT_TEMPLATES.get(family, CHAT_TEMPLATES["qwen"])
+    template_str = CHAT_TEMPLATES.get(family)
+    if template_str is None:
+        raise ValueError(
+            f"No local chat template is available for family {family!r}; "
+            "the base tokenizer must supply tokenizer_config.json/chat_template.jinja."
+        )
     target_jinja.write_text(template_str, encoding="utf-8")
     logger.info(f"Created default chat_template.jinja for family '{family}' at {target_jinja}")
 
@@ -370,7 +415,7 @@ def ensure_generation_config(output_dir: Path, family: str) -> None:
     if config_path.exists():
         return
 
-    family_cfg = FAMILY_GENERATION_CONFIGS.get(family, FAMILY_GENERATION_CONFIGS["qwen"])
+    family_cfg = FAMILY_GENERATION_CONFIGS.get(family, FAMILY_GENERATION_CONFIGS["generic"])
     config_data = {k: v for k, v in family_cfg.items() if k != "notes"}
     with open(config_path, "w", encoding="utf-8") as f:
         json.dump(config_data, f, indent=2)
@@ -425,60 +470,14 @@ def export_merged_hf(
     trust_remote_code: bool = True,
 ) -> None:
     """Merge LoRA into base model and save in full Hugging Face format."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    import torch
-
-    dtype = torch.bfloat16 if save_dtype == "bfloat16" else torch.float16
-
-    # Attempt merge with Unsloth FastLanguageModel
-    merged_successfully = False
-    try:
-        from unsloth import FastLanguageModel  # type: ignore[import-untyped]
-
-        logger.info(f"Loading LoRA and base model via Unsloth from {model_path} / {base_model}...")
-        fast_lm: Any = FastLanguageModel
-        model, tokenizer = fast_lm.from_pretrained(
-            model_name=model_path if os.path.isdir(model_path) else base_model,
-            max_seq_length=max_seq_length,
-            dtype=dtype,
-            load_in_4bit=False,
-            trust_remote_code=trust_remote_code,
-        )
-        logger.info("Merging LoRA weights with Unsloth merge_and_unload()...")
-        model = model.merge_and_unload()
-        logger.info(f"Saving merged HF model to {output_dir}...")
-        model.save_pretrained(output_dir)
-        tokenizer.save_pretrained(output_dir)
-        merged_successfully = True
-    except Exception as exc:
-        logger.warning(
-            f"Unsloth merge failed ({exc}). Falling back to Transformers + PEFT pipeline..."
-        )
-
-    if not merged_successfully:
-        from peft import PeftModel
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        logger.info(f"Loading base model via Transformers: {base_model}...")
-        auto_tok_fb: Any = AutoTokenizer
-        tokenizer_fallback: Any = auto_tok_fb.from_pretrained(
-            base_model, trust_remote_code=trust_remote_code
-        )
-        auto_model: Any = AutoModelForCausalLM
-        base_causal_model: Any = auto_model.from_pretrained(
-            base_model,
-            dtype=dtype,
-            device_map="auto",
-            trust_remote_code=trust_remote_code,
-        )
-        logger.info(f"Applying LoRA adapter from {model_path}...")
-        peft_cls: Any = PeftModel
-        peft_model: Any = peft_cls.from_pretrained(base_causal_model, model_path)
-        logger.info("Merging LoRA weights into base model...")
-        merged_model: Any = peft_model.merge_and_unload()
-        logger.info(f"Saving merged model weights to {output_dir}...")
-        merged_model.save_pretrained(output_dir)
-        tokenizer_fallback.save_pretrained(output_dir)
+    del max_seq_length
+    merge_lora_to_hf(
+        Path(model_path),
+        base_model,
+        output_dir,
+        save_dtype=save_dtype,
+        trust_remote_code=trust_remote_code,
+    )
 
     ensure_chat_template(output_dir, family, base_model if os.path.isdir(base_model) else None)
     ensure_generation_config(output_dir, family)
@@ -500,22 +499,24 @@ def export_gguf_unsloth(
     quant: str = "q4_k_m",
     max_seq_length: int = 4096,
     trust_remote_code: bool = True,
+    output_file: str = "",
+    llama_cpp_dir: Path = DEFAULT_LLAMA_CPP_DIR,
+    quantizer_path: Path | None = None,
+    smoke_test: bool = False,
 ) -> None:
-    """Merge LoRA and export to GGUF using Unsloth native save_pretrained_gguf with Dynamic 3.0 checks."""
+    """Merge LoRA and export through the architecture-neutral llama.cpp path."""
     output_dir.mkdir(parents=True, exist_ok=True)
     quant_lower = quant.lower()
 
-    # Dynamic 3.0 Divergence-300 @32 check
+    # Agentic quantization floor
     if any(k in quant_lower for k in ["iq1", "tq1", "q1_0", "1bit", "1_bit"]):
         logger.warning(
-            "⚠️  QUANTIZATION WARNING (Unsloth Dynamic 3.0): You selected a 1-bit quantization variant (%s). "
-            "Unsloth Divergence-300 @32 benchmarks demonstrate that 1-bit quants suffer from sharp accuracy drops "
-            "(<8-10%% trajectory retention), tool-calling failure, and endless generation loops. "
-            "For Rust coding and agentic workflows, UD-Q2_K_XL or UD-Q4_K_XL is strongly recommended.",
+            "⚠️  QUANTIZATION WARNING: You selected a 1-bit quantization variant (%s). "
+            "These quants can suffer sharp accuracy drops, tool-calling failure, and endless "
+            "generation loops. Q4_K_M is recommended for Rust coding and agentic workflows.",
             quant,
         )
 
-    # Check for MTP auxiliary layers
     base_path = Path(base_model) if os.path.isdir(base_model) else None
     if base_path and (base_path / "model-mtp-restored.safetensors").exists():
         logger.info(
@@ -523,23 +524,41 @@ def export_gguf_unsloth(
             "Ensure MTP projection layers remain at Q8_0 or FP16 to retain >55-65%% speculative acceptance rates."
         )
 
-    from unsloth import FastLanguageModel  # type: ignore[import-untyped]
-
-    logger.info(f"Loading LoRA/base for GGUF export ({quant}) via Unsloth...")
-    fast_lm_gguf: Any = FastLanguageModel
-    model, tokenizer = fast_lm_gguf.from_pretrained(
-        model_name=model_path if os.path.isdir(model_path) else base_model,
+    final_file = (
+        Path(output_file)
+        if Path(output_file).is_absolute()
+        else output_dir / (output_file or f"{output_dir.name}-{quant}.gguf")
+    )
+    logger.info(f"Exporting GGUF ({quant}) to {final_file}...")
+    export_gguf(
+        adapter_dir=Path(model_path),
+        base_model=base_model,
+        output_file=final_file,
+        quant=quant,
         max_seq_length=max_seq_length,
-        dtype=None,
-        load_in_4bit=True,
         trust_remote_code=trust_remote_code,
+        llama_cpp_dir=llama_cpp_dir,
+        quantizer_path=quantizer_path,
+        smoke_test=smoke_test,
     )
 
-    logger.info("Merging LoRA adapter...")
-    model = model.merge_and_unload()
-
-    logger.info(f"Saving GGUF ({quant}) to {output_dir}...")
-    model.save_pretrained_gguf(output_dir.as_posix(), tokenizer, quantization_method=quant)
+    system_prompt = (
+        "You are an expert Rust programmer and cybersecurity engineer specializing in systems "
+        "programming, async Rust, ESP32 embedded development, RustSec vulnerability analysis, "
+        f"and living-off-the-land security. Knowledge cutoff: {get_cutoff_date()}."
+    )
+    modelfile_path = output_dir / "Modelfile"
+    from_path = (
+        final_file.name
+        if final_file.resolve().parent == output_dir.resolve()
+        else final_file.resolve().as_posix()
+    )
+    modelfile_path.write_text(
+        f"FROM {from_path}\n"
+        "PARAMETER num_ctx 32768\n"
+        f'SYSTEM """{system_prompt}"""\n',
+        encoding="utf-8",
+    )
 
     create_unsloth_model_card(
         output_dir=output_dir,
@@ -614,6 +633,10 @@ def execute_export(
             quant=args.quant,
             max_seq_length=args.max_seq_length,
             trust_remote_code=args.trust_remote_code,
+            output_file=args.output_file,
+            llama_cpp_dir=Path(args.llama_cpp_dir),
+            quantizer_path=Path(args.quantizer_path) if args.quantizer_path else None,
+            smoke_test=args.smoke_test,
         )
 
 
@@ -650,7 +673,7 @@ def main() -> None:
         "--quant",
         type=str,
         default="q4_k_m",
-        help="Quantization method for GGUF mode (e.g. ud_q4_k_xl, ud_q2_k_xl, q4_k_m, q5_k_m, q8_0, f16)",
+        help="llama-quantize method for GGUF mode (e.g. q4_k_m, q5_k_m, q8_0, f16)",
     )
     parser.add_argument(
         "--save-dtype",
@@ -664,6 +687,29 @@ def main() -> None:
         type=int,
         default=4096,
         help="Maximum sequence length (default: 4096)",
+    )
+    parser.add_argument(
+        "--output-file",
+        type=str,
+        default="",
+        help="Final GGUF filename for gguf mode (relative to --output-dir unless absolute)",
+    )
+    parser.add_argument(
+        "--llama-cpp-dir",
+        type=str,
+        default=str(DEFAULT_LLAMA_CPP_DIR),
+        help="Pinned llama.cpp checkout used for conversion and quantization",
+    )
+    parser.add_argument(
+        "--quantizer-path",
+        type=str,
+        default="",
+        help="Optional explicit path to llama-quantize",
+    )
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Run llama-cli with a one-token prompt after validating the final GGUF",
     )
     parser.add_argument(
         "--trust-remote-code",

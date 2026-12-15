@@ -15,8 +15,9 @@ This project contains the complete pipeline to train a specialized LoRA adapter 
 4. **Dataset Creation** (Script 08): Converts chunks into Alpaca instruction-response format.
 5. **Training** ([train.py](train.py)): Trains LoRA using Unsloth or Transformers/PEFT.
 6. **Agent Serving** (`serve_coding_agent.py`): Serves base model + LoRA over an OpenAI-compatible API for coding agents.
-7. **Export** (Script 09): Packages the trained LoRA adapter with metadata and a `Modelfile`.
-8. **Merge + GGUF** (Script 10): Merges the adapter with the base model and exports a runnable GGUF bundle for Ollama.
+7. **Export metadata** (Script 09): Packages standalone adapter metadata.
+8. **Merge + GGUF** (Scripts 10/11): Merges in full precision, converts with
+   architecture-native llama.cpp, quantizes, validates, and writes one GGUF.
 
 ## Phase 1: Environment Setup
 
@@ -35,6 +36,13 @@ uv pip install -e ".[dev]"
 
 # Install Ollama
 curl -fsSL https://ollama.com/install.sh | sh
+
+# Pin the llama.cpp converter/runtime used by the portable GGUF export
+git clone https://github.com/ggml-org/llama.cpp.git external/llama.cpp
+git -C external/llama.cpp checkout fdbe493884ea993bd5caf510827fc8acf5d29b3c
+cmake -S external/llama.cpp -B external/llama.cpp/build -DLLAMA_CURL=OFF
+cmake --build external/llama.cpp/build --config Release \
+  --target llama-quantize llama-cli -j
 ```
 
 ### Unsloth Studio (Google Colab) Setup
@@ -356,7 +364,21 @@ explicitly rather than silently dropping monitoring.
    - **VRAM Requirement:** ~12-16GB.
    - **Note:** This script uses the ChatML prompt format native to Qwen.
 
-### Option C: Training NVIDIA Nemotron 3 Nano 4B
+### Option C: Training Nanbeige 4.3 3B
+
+```bash
+uv run python train.py nanbeige4.3-3B --dry-run
+uv run python train.py nanbeige4.3-3B
+```
+
+This custom `NanbeigeForCausalLM` recipe requires remote-code loading, targets
+the seven attention/MLP projections, and formats examples with Nanbeige's
+ChatML plus `<think>` structure. Use `--hardware-profile rtx4070` for 4-bit
+QLoRA on 12GB CUDA or `--hardware-profile mac_48gb` for bf16 on Apple Silicon.
+See [NANBEIGE.md](NANBEIGE.md) for the complete merge, Q4_K_M, Ollama, Unsloth
+Studio, and Hugging Face publication workflow.
+
+### Option D: Training NVIDIA Nemotron 3 Nano 4B
 
 The Nemotron 3 Nano training script provides production-grade features including validation, checkpointing, and hardware-aware configuration.
 
@@ -553,6 +575,15 @@ the hardware profile, which overrides recipe defaults. All recipes share the
   - **Prompt Format:** Native ChatML instruction format
   - **Key Features:** Qwen3-8B causal backbone alignment for adaptively looped diffusion modeling, dry-run preflight checks, resumable checkpointing
 
+- [train.py nanbeige4.3-3B](train.py) (Nanbeige 4.3 3B) — See [NANBEIGE.md](NANBEIGE.md):
+  - **Rank (r):** 16
+  - **Alpha:** 16
+  - **Target Modules:** `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`
+  - **Optimizer:** AdamW 8-bit on CUDA, AdamW on Apple Silicon
+  - **Architecture:** 22 physical decoder layers executed over two loops
+  - **Prompt Format:** Nanbeige ChatML with `<think>`/`</think>` assistant structure
+  - **Key Features:** Remote-code support, native llama.cpp GGUF architecture, 4-bit QLoRA profiles
+
 ## Phase 4: Serving with AI Coding Agents
 
 Load the trained LoRA adapter directly alongside the base model to use with AI coding agents like Cline, Roo Code, Continue.dev, Aider, and Cursor:
@@ -573,66 +604,47 @@ In your coding agent settings:
 
 See [K2_HORIZON.md](K2_HORIZON.md) for full configuration details and vLLM / SGLang deployment commands.
 
-## Phase 5: Exporting to Ollama
+## Phase 5: Portable merge and Q4_K_M export
 
-Once training is complete:
+Use the same architecture-neutral command for any trained adapter whose base
+architecture is supported by the pinned llama.cpp checkout:
 
-1. **Package the trained adapter with Script 09:**
+```bash
+uv run python scripts/11_export_unsloth.py \
+  --model models/nanbeige4_3_3b_rust_lora \
+  --base Nanbeige/Nanbeige4.3-3B \
+  --mode gguf \
+  --quant q4_k_m \
+  --output-dir dist/nanbeige4.3-3b-rust-Q4_K_M \
+  --output-file nanbeige4.3-3b-rust-Q4_K_M.gguf \
+  --llama-cpp-dir external/llama.cpp \
+  --smoke-test
+```
 
-   Script `scripts/09_create_modelfile.py` exports the trained LoRA adapter as an adapter-only package and writes a `Modelfile` with base model metadata and training economics.
+For another model, replace only `--model`, `--base`, output paths, and `--quant`.
+The command preserves the source tokenizer chat template and architecture
+metadata, removes temporary merged/F16 artifacts, validates the final GGUF, and
+writes a Hugging Face model card plus an Ollama `Modelfile`.
 
-   ```bash
-   uv run python scripts/09_create_modelfile.py --model models/k2_horizon_rust_lora --name rust-k2-horizon --base k2_horizon
+Script 10 is the Ollama-oriented wrapper for the same pipeline:
 
-   uv run python scripts/09_create_modelfile.py --model models/granite_rust_lora --name rust-granite --base granite
+```bash
+uv run python scripts/10_export_ollama.py \
+  --model models/nanbeige4_3_3b_rust_lora \
+  --name rust-nanbeige \
+  --base Nanbeige/Nanbeige4.3-3B \
+  --quant q4_k_m \
+  --llama-cpp-dir external/llama.cpp \
+  --smoke-test
 
-   uv run python scripts/09_create_modelfile.py --model models/qwen3_5_4b_rust_lora --name rust-qwen --base qwen
+ollama create rust-nanbeige -f models/rust-nanbeige_gguf/Modelfile
+ollama run rust-nanbeige
+```
 
-   uv run python scripts/09_create_modelfile.py --model models/nemotron3_nano_rust_lora --name rust-nemotron --base nemotron
-   ```
-
-   Optionally, provide `--base-model` to override the base model ID or local path used in the generated `Modelfile`.
-
-2. **Merge and export GGUF with Script 10:**
-
-   Use `scripts/10_export_ollama.py` to merge the adapter with the base model and export a runnable GGUF package.
-
-   **Option 1: Standard export (downloads base model from HuggingFace if not cached)**
-
-   ```bash
-   # For IFM K2-Horizon 3.7B
-   uv run python scripts/10_export_ollama.py --model models/k2_horizon_rust_lora --name rust-k2-horizon --base IFM/K2-Horizon-3.7B
-
-   # For Granite 4.2 8B
-   uv run python scripts/10_export_ollama.py --model models/granite_rust_lora --name rust-granite --base ibm-granite/granite-4.2-8b
-
-   # For Qwen 3.5 4B
-   uv run python scripts/10_export_ollama.py --model models/qwen3_5_4b_rust_lora --name rust-qwen --base Qwen/Qwen3.5-4B
-
-   # For Nemotron 3 Nano 4B
-   uv run python scripts/10_export_ollama.py --model models/nemotron3_nano_rust_lora --name rust-nemotron --base NVIDIA/Nemotron-3-Nano-4B
-   ```
-
-   **Option 2: Use local GGUF or model file**
-
-   ```bash
-   uv run python scripts/10_export_ollama.py --model models/granite_rust_lora --name rust-granite --base /path/to/granite-4.2-8b-Q4_K_M.gguf
-   ```
-
-   _(This skips downloading from HuggingFace and uses your local file directly.)_
-
-   _Script 10 merges the LoRA weights with the specified base model and quantizes the merged model to Q4_K_M._
-
-3. **Import into Ollama:**
-
-   ```bash
-   ollama create rust-granite -f models/rust-granite_gguf/Modelfile
-   ```
-
-4. **Test the Model:**
-   ```bash
-   ollama run rust-granite "How do I set up a WiFi connection on an ESP32 using esp-wifi and async Rust?"
-   ```
+Do not pass an existing GGUF as `--base`: merging a LoRA first requires the
+full-precision Hugging Face base model. To publish the single final GGUF, follow
+[NANBEIGE.md](NANBEIGE.md#5-publish-the-single-gguf-to-hugging-face) and replace
+the artifact names for the selected model.
 
 ## Phase 6: Quantization & Unsloth Studio Export
 
@@ -655,12 +667,16 @@ uv run python scripts/11_export_unsloth.py \
   --base IFM/K2-Horizon-3.7B \
   --mode adapter
 
-# 3. Direct GGUF quantization (Q4_K_M)
+# 3. Canonical GGUF quantization (Q4_K_M)
 uv run python scripts/11_export_unsloth.py \
-  --model models/qwen3_8_27b_rust_lora \
-  --base Qwen/Qwen3.8-27B \
+  --model models/nanbeige4_3_3b_rust_lora \
+  --base Nanbeige/Nanbeige4.3-3B \
   --mode gguf \
-  --quant q4_k_m
+  --quant q4_k_m \
+  --output-dir dist/nanbeige4.3-3b-rust-Q4_K_M \
+  --output-file nanbeige4.3-3b-rust-Q4_K_M.gguf \
+  --llama-cpp-dir external/llama.cpp \
+  --smoke-test
 ```
 
 For the complete guide on creating an extreme 2-bit **$IQ2\_XS$** merge with **Multi-Token Prediction (MTP)** and an **Importance Matrix (imatrix)** for Qwen 3.8 27B, see [QUANTIZIZE.md](QUANTIZIZE.md#4-showcase-extreme-iq2_xs-merge-with-mtp-for-unsloth-studio).

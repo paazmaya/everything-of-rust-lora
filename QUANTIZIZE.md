@@ -1,6 +1,10 @@
 # Quantization Guide: LoRA Compression, Base Merging & Unsloth Studio Deployment
 
-This guide explains how to compress and quantize trained Rust fine-tuning artifacts from this repository. It covers both **standalone LoRA adapter compression** (retaining modular adapters without merging) and **merged base + adapter quantization** across all five supported model architectures.
+This guide explains how to compress and quantize trained Rust fine-tuning
+artifacts from this repository. It covers both **standalone LoRA adapter
+compression** (retaining modular adapters without merging) and **merged base +
+adapter quantization**. The canonical Q4_K_M pipeline is model-agnostic and is
+used for all registered model variants.
 
 A dedicated deep dive demonstrates how to produce an extreme 2-bit $IQ2\_XS$ quantization with **Multi-Token Prediction (MTP)** and an **Importance Matrix (imatrix)** based on DavidAU's [Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU](https://huggingface.co/DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU), verified for [Unsloth Studio](https://unsloth.ai/docs/new/studio/chat) and [Ollama](https://ollama.com).
 
@@ -10,6 +14,7 @@ A dedicated deep dive demonstrates how to produce an extreme 2-bit $IQ2\_XS$ qua
 
 - [Quantization Guide: LoRA Compression, Base Merging \& Unsloth Studio Deployment](#quantization-guide-lora-compression-base-merging--unsloth-studio-deployment)
   - [Table of Contents](#table-of-contents)
+  - [Canonical one-file GGUF recipe](#canonical-one-file-gguf-recipe)
   - [1. Quantization Fundamentals: Standalone vs. Merged](#1-quantization-fundamentals-standalone-vs-merged)
     - [Mathematical Weight Representation](#mathematical-weight-representation)
   - [2. Shrinking LoRA Standalone (No Base Model Merge)](#2-shrinking-lora-standalone-no-base-model-merge)
@@ -38,6 +43,8 @@ A dedicated deep dive demonstrates how to produce an extreme 2-bit $IQ2\_XS$ qua
       - [Unsloth Specific Optimizations](#unsloth-specific-optimizations-3)
     - [Model 5: Qwen 3.8 27B (Standard Pipeline)](#model-5-qwen-38-27b-standard-pipeline)
       - [Unsloth Specific Optimizations](#unsloth-specific-optimizations-4)
+    - [Model 6: Amazon ALoDLM-8B](#model-6-amazon-alodlm-8b-standard-causal-backbone-pipeline)
+    - [Model 7: Nanbeige 4.3 3B](#model-7-nanbeige-43-3b)
   - [5. Showcase: Extreme $IQ2\_XS$ Merge with MTP for Unsloth Studio](#5-showcase-extreme-iq2_xs-merge-with-mtp-for-unsloth-studio)
     - [Architectural Comparison: Source NM-DAU vs. Target MTP-GGUF](#architectural-comparison-source-nm-dau-vs-target-mtp-gguf)
     - [Multi-Token Prediction (MTP) Mechanics \& Token Acceptance](#multi-token-prediction-mtp-mechanics--token-acceptance)
@@ -55,6 +62,73 @@ A dedicated deep dive demonstrates how to produce an extreme 2-bit $IQ2\_XS$ qua
       - [Step 1: Launch Unsloth Studio](#step-1-launch-unsloth-studio)
       - [Step 2: Configure Model in Studio UI](#step-2-configure-model-in-studio-ui)
   - [6. Tooling Ecosystem \& Setup References](#6-tooling-ecosystem--setup-references)
+
+---
+
+## Canonical one-file GGUF recipe
+
+Pin the tested llama.cpp converter/runtime once:
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp.git external/llama.cpp
+git -C external/llama.cpp checkout fdbe493884ea993bd5caf510827fc8acf5d29b3c
+cmake -S external/llama.cpp -B external/llama.cpp/build -DLLAMA_CURL=OFF
+cmake --build external/llama.cpp/build --config Release \
+  --target llama-quantize llama-cli -j
+```
+
+Then replace the four variables for any registered or explicitly supplied
+Hugging Face model:
+
+```bash
+BASE_MODEL="Nanbeige/Nanbeige4.3-3B"
+ADAPTER_DIR="models/nanbeige4_3_3b_rust_lora"
+ARTIFACT_NAME="nanbeige4.3-3b-rust-Q4_K_M"
+OUTPUT_DIR="dist/${ARTIFACT_NAME}"
+
+uv run python scripts/11_export_unsloth.py \
+  --model "${ADAPTER_DIR}" \
+  --base "${BASE_MODEL}" \
+  --mode gguf \
+  --quant q4_k_m \
+  --output-dir "${OUTPUT_DIR}" \
+  --output-file "${ARTIFACT_NAME}.gguf" \
+  --llama-cpp-dir external/llama.cpp \
+  --smoke-test
+```
+
+The command merges in full precision, performs native architecture conversion,
+quantizes the merged weights, validates source dimensions/tokenizer/chat/loop
+metadata, and deletes the temporary merged checkpoint and F16 GGUF. The output
+directory contains only one GGUF plus `README.md` and `Modelfile`.
+
+`--quant` remains generic (`q4_k_m`, `q5_k_m`, `q8_0`, `f16`, `bf16`, and other
+quantizer formats supported by that llama.cpp revision), while this project's
+distribution default is `q4_k_m`. The converter fails explicitly if the source
+architecture is unsupported; it never falls back to Qwen.
+
+Import the same file into Ollama:
+
+```bash
+ollama create rust-model -f "${OUTPUT_DIR}/Modelfile"
+```
+
+Upload only the one final model file plus the model card:
+
+```bash
+hf upload YOUR_NAME/"${ARTIFACT_NAME}" \
+  "${OUTPUT_DIR}/${ARTIFACT_NAME}.gguf" \
+  "${ARTIFACT_NAME}.gguf" \
+  --repo-type model
+
+hf upload YOUR_NAME/"${ARTIFACT_NAME}" \
+  "${OUTPUT_DIR}/README.md" \
+  README.md \
+  --repo-type model
+```
+
+See [NANBEIGE.md](NANBEIGE.md) for the complete Nanbeige training, thinking-mode,
+runtime compatibility, and publication commands.
 
 ---
 
@@ -367,7 +441,11 @@ For users deploying on modern NVIDIA Blackwell architectures (RTX 5080, RTX 5090
 
 ## 4. Architecture-Specific Optimization Recipes
 
-Below are detailed, model-specific optimization recipes for all five project architectures, incorporating Unsloth Studio parameters, llama.cpp flags, and hardware requirements.
+Below are detailed, model-specific optimization recipes for all registered
+project architectures, incorporating Unsloth Studio parameters, llama.cpp
+flags, and hardware requirements. For a standard distributable Q4_K_M artifact,
+prefer the canonical command above; the manual two-step commands in this
+section are retained for advanced per-tensor or imatrix workflows.
 
 ### Model 1: IBM Granite 4.2 8B
 
@@ -608,6 +686,33 @@ llama-quantize \
     models/alodlm_8b_Q4_K_M.gguf \
     Q4_K_M
 ```
+
+### Model 7: Nanbeige 4.3 3B
+
+- **Trainer:** `train.py nanbeige4.3-3B`
+- **Documentation:** [NANBEIGE.md](NANBEIGE.md)
+- **Base Model:** `Nanbeige/Nanbeige4.3-3B`
+- **Physical Layers / Loops:** 22 / 2
+- **Runtime Architecture:** native `nanbeige`
+
+Use the canonical command rather than manual loop unrolling:
+
+```bash
+uv run python scripts/11_export_unsloth.py \
+  --model models/nanbeige4_3_3b_rust_lora \
+  --base Nanbeige/Nanbeige4.3-3B \
+  --mode gguf \
+  --quant q4_k_m \
+  --output-dir dist/nanbeige4.3-3b-rust-Q4_K_M \
+  --output-file nanbeige4.3-3b-rust-Q4_K_M.gguf \
+  --llama-cpp-dir external/llama.cpp \
+  --smoke-test
+```
+
+The resulting metadata contains `general.architecture=nanbeige`,
+`nanbeige.num_loops=2`, and `nanbeige.skip_loop_final_norm=false`. The same
+single GGUF can be loaded by Ollama, Unsloth Studio, or another llama.cpp-derived
+engine only when that engine includes native Nanbeige runtime support.
 
 ---
 

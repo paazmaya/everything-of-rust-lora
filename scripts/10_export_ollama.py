@@ -1,25 +1,19 @@
 #!/usr/bin/env python3
 """
-Export trained LoRA to Ollama GGUF format with Q4_K_M quantization.
-Run this AFTER training is complete.
+Merge a trained LoRA and export an Ollama-ready portable GGUF.
 
-Quantization: Q4_K_M (4-bit K_M) - recommended for Granite 4.2 8B
-See: https://huggingface.co/ibm-granite/granite-4.2-8b-GGUF?show_file_info=granite-4.2-8b-Q4_K_M.gguf
-
-Documentation References:
-- Unsloth: https://unsloth.ai/docs/models/ibm-granite-4.1
-- HF Model Card: https://huggingface.co/ibm-granite/granite-4.2-8b-GGUF
-- HF Blog: https://huggingface.co/blog/ibm-granite/granite-4-1
-- IBM Docs: https://www.ibm.com/granite/docs/models/granite4-1
+The architecture-neutral path is full-precision HF merge, pinned llama.cpp
+conversion, Q4_K_M quantization, metadata validation, and Modelfile generation.
+Any source architecture supported by that converter can be used.
 """
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
-from peft import PeftModel
-from unsloth import FastLanguageModel
+
+from scripts.gguf_export import DEFAULT_LLAMA_CPP_DIR, export_gguf
 
 
 def get_cutoff_date() -> str:
@@ -27,9 +21,16 @@ def get_cutoff_date() -> str:
     cfg_file = Path(__file__).parent.parent / "config" / "cybersec.yaml"
     if not cfg_file.exists():
         raise FileNotFoundError(f"Missing required configuration file: {cfg_file}")
-    with open(cfg_file) as f:
-        cfg = yaml.safe_load(f) or {}
-    cutoff = cfg.get("metadata", {}).get("cutoff_date")
+    with cfg_file.open(encoding="utf-8") as stream:
+        raw_cfg: object = yaml.safe_load(stream) or {}
+    if not isinstance(raw_cfg, dict):
+        raise ValueError(f"Expected a mapping at the root of {cfg_file}")
+    cfg = cast(dict[str, Any], raw_cfg)
+    raw_metadata = cfg.get("metadata")
+    if not isinstance(raw_metadata, dict):
+        raise ValueError(f"metadata not found in {cfg_file}")
+    metadata = cast(dict[str, Any], raw_metadata)
+    cutoff = metadata.get("cutoff_date")
     if not cutoff:
         raise ValueError(f"cutoff_date not found in {cfg_file} under metadata.cutoff_date")
     return str(cutoff)
@@ -44,11 +45,13 @@ def detect_family(model_hint: str) -> str:
         return "k2_horizon"
     if "nemotron" in hint or "nemo" in hint:
         return "nemotron"
+    if "nanbeige" in hint:
+        return "nanbeige"
     if "3.8" in hint or "qwen3.8" in hint or "27b" in hint:
         return "qwen3_8"
     if "qwen" in hint:
         return "qwen"
-    return "qwen"
+    return "generic"
 
 
 def build_ollama_modelfile_content(
@@ -127,7 +130,24 @@ TEMPLATE \"\"\"{{{{ if .System }}}}<|im_start|>system
 {{{{ .Response }}}}<|im_end|>\"\"\"
 SYSTEM {system_prompt}
 """
+    elif family == "nanbeige":
+        return f"""FROM {from_path}
+PARAMETER temperature 0.6
+PARAMETER top_p 0.95
+PARAMETER top_k 20
+PARAMETER min_p 0.0
+PARAMETER num_ctx 65536
+PARAMETER stop "<|im_start|>"
+PARAMETER stop "<|im_end|>"
+PARAMETER stop "<|endoftext|>"
+SYSTEM \"\"\"{system_prompt}\"\"\"
+"""
     else:  # qwen 3.5 4b
+        if family == "generic":
+            return f"""FROM {from_path}
+PARAMETER num_ctx 32768
+SYSTEM \"\"\"{system_prompt}\"\"\"
+"""
         return f"""FROM {from_path}
 PARAMETER temperature 0.6
 PARAMETER top_p 0.95
@@ -148,7 +168,16 @@ SYSTEM {system_prompt}
 
 
 def export_to_ollama(
-    model_path: str, model_name: str, base_model: str, quant: str = "q4_k_m"
+    model_path: str,
+    model_name: str,
+    base_model: str,
+    quant: str = "q4_k_m",
+    *,
+    output_dir: str = "",
+    output_file: str = "",
+    llama_cpp_dir: Path = DEFAULT_LLAMA_CPP_DIR,
+    quantizer_path: Path | None = None,
+    smoke_test: bool = False,
 ) -> None:
     """
     Export trained LoRA to GGUF format and create Ollama Modelfile.
@@ -156,14 +185,9 @@ def export_to_ollama(
     Args:
         model_path: Path to trained LoRA weights (e.g., models/granite_rust_lora)
         model_name: Name for the exported model (e.g., rust-granite)
-        base_model: Base model identifier or local path. Can be:
-            - HuggingFace model ID: "ibm-granite/granite-4.2-8b" or "Qwen/Qwen3.5-4B"
-            - Local file path: "/path/to/granite-4.2-8b-Q4_K_M.gguf"
+        base_model: Full Hugging Face base model ID or local HF checkpoint directory.
         quant: Quantization method (default: q4_k_m = Q4_K_M, 4-bit K_M)
     """
-    model: Any
-    tokenizer: Any
-
     effective_base = base_model
     adapter_cfg_path = os.path.join(model_path, "adapter_config.json")
     if not effective_base and os.path.exists(adapter_cfg_path):
@@ -172,59 +196,40 @@ def export_to_ollama(
         with open(adapter_cfg_path, encoding="utf-8") as f:
             cfg = json.load(f)
             effective_base = cfg.get("base_model_name_or_path", "")
+    if not effective_base:
+        raise ValueError(
+            f"Cannot resolve the base model for {model_path}. Pass --base <hf_id_or_hf_dir>."
+        )
+    if effective_base.lower().endswith(".gguf"):
+        raise ValueError(
+            "LoRA merge requires a full-precision Hugging Face base model, not a GGUF file."
+        )
 
     family = detect_family(effective_base or model_path or model_name)
     print(f"Detected model architecture family: {family}")
 
-    if effective_base and effective_base != model_path:
-        print(f"Loading base model from {effective_base}...")
-        model, tokenizer = FastLanguageModel.from_pretrained(
-            model_name=effective_base,
-            max_seq_length=4096,
-            dtype=None,
-            load_in_4bit=True,
-            trust_remote_code=True,
-        )
-        print(f"Applying LoRA adapter from {model_path}...")
-        model = PeftModel.from_pretrained(model, model_path, is_trainable=False)
-    elif os.path.isdir(model_path) and os.path.exists(adapter_cfg_path):
-        print(f"Loading LoRA checkpoint and configured base model from {model_path}...")
-        model, tokenizer = FastLanguageModel.from_pretrained(
-            model_name=model_path,
-            max_seq_length=4096,
-            dtype=None,
-            load_in_4bit=True,
-            trust_remote_code=True,
-        )
-    else:
-        raise ValueError(
-            f"Cannot resolve base model for {model_path}. Provide --base <model_id_or_path>."
-        )
-
-    # Merge LoRA weights into base model
-    print("Merging LoRA weights...")
-    model = model.merge_and_unload()
-
-    # Save as GGUF
-    gguf_dir = f"models/{model_name}_gguf"
-    print(f"Saving to GGUF ({quant}) at {gguf_dir}...")
-    result = model.save_pretrained_gguf(gguf_dir, tokenizer, quantization_method=quant)
-    gguf_files = result.get("gguf_files") if isinstance(result, dict) else None
-    gguf_filename = None
-    if gguf_files:
-        gguf_filename = os.path.basename(gguf_files[0])
-    else:
-        # Fallback: find the first GGUF file in the output directory
-        if os.path.isdir(gguf_dir):
-            for entry in os.listdir(gguf_dir):
-                if entry.lower().endswith(".gguf"):
-                    gguf_filename = entry
-                    break
-
-    # Create Ollama Modelfile
-    if gguf_filename is None:
-        raise RuntimeError(f"Could not determine GGUF filename in {gguf_dir}.")
-    from_path = gguf_filename
+    gguf_dir = Path(output_dir or f"models/{model_name}_gguf")
+    final_file = (
+        Path(output_file)
+        if Path(output_file).is_absolute()
+        else gguf_dir / (output_file or f"{model_name}-{quant}.gguf")
+    )
+    print(f"Merging, converting, and quantizing to {final_file}...")
+    export_gguf(
+        adapter_dir=Path(model_path),
+        base_model=effective_base,
+        output_file=final_file,
+        quant=quant,
+        llama_cpp_dir=llama_cpp_dir,
+        quantizer_path=quantizer_path,
+        smoke_test=smoke_test,
+        trust_remote_code=True,
+    )
+    from_path = (
+        final_file.name
+        if final_file.resolve().parent == gguf_dir.resolve()
+        else final_file.resolve().as_posix()
+    )
 
     cutoff_date = get_cutoff_date()
 
@@ -241,7 +246,8 @@ def export_to_ollama(
         system_prompt=system_prompt,
     )
 
-    modelfile_path = f"{gguf_dir}/Modelfile"
+    modelfile_path = gguf_dir / "Modelfile"
+    gguf_dir.mkdir(parents=True, exist_ok=True)
     with open(modelfile_path, "w") as f:
         f.write(modelfile_content)
 
@@ -270,8 +276,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--base",
         type=str,
-        default="ibm-granite/granite-4.2-8b-GGUF",
-        help="Base model (HF model ID or local GGUF file path). Examples: 'ibm-granite/granite-4.2-8b-GGUF' or '/path/to/granite-4.2-8b-Q4_K_M.gguf'",
+        default="",
+        help="Full Hugging Face base model ID or local HF directory; defaults to adapter metadata",
     )
     parser.add_argument(
         "--quant",
@@ -279,5 +285,28 @@ if __name__ == "__main__":
         default="q4_k_m",
         help="Quantization method (default: q4_k_m = Q4_K_M, 4-bit K_M)",
     )
+    parser.add_argument("--output-dir", default="", help="Destination directory for the GGUF bundle")
+    parser.add_argument("--output-file", default="", help="Final GGUF filename")
+    parser.add_argument(
+        "--llama-cpp-dir",
+        default=str(DEFAULT_LLAMA_CPP_DIR),
+        help="Pinned llama.cpp checkout used for conversion and quantization",
+    )
+    parser.add_argument("--quantizer-path", default="", help="Optional llama-quantize path")
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Run a one-token llama-cli smoke test after export",
+    )
     args = parser.parse_args()
-    export_to_ollama(args.model, args.name, args.base, args.quant)
+    export_to_ollama(
+        args.model,
+        args.name,
+        args.base,
+        args.quant,
+        output_dir=args.output_dir,
+        output_file=args.output_file,
+        llama_cpp_dir=Path(args.llama_cpp_dir),
+        quantizer_path=Path(args.quantizer_path) if args.quantizer_path else None,
+        smoke_test=args.smoke_test,
+    )

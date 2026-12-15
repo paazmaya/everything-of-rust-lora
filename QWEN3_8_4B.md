@@ -148,18 +148,16 @@ Once training is complete, the LoRA adapter can be merged and exported for Ollam
 
 ### Ollama Deployment
 
-Generate an Ollama Modelfile and register the fine-tuned model:
+Merge, quantize, and generate an Ollama Modelfile in one validated command:
 
 ```bash
-uv run python scripts/09_create_modelfile.py \
-  --model models/qwen3_8_4b_rust_lora \
-  --name rust-qwen3-8-4b \
-  --base qwen3_8
-
 uv run python scripts/10_export_ollama.py \
   --model models/qwen3_8_4b_rust_lora \
   --name rust-qwen3-8-4b \
-  --base empero-ai/Qwen3.8-4B-Distill
+  --base empero-ai/Qwen3.8-4B-Distill \
+  --quant q4_k_m \
+  --llama-cpp-dir external/llama.cpp \
+  --smoke-test
 ```
 
 Test inference in Ollama:
@@ -173,22 +171,15 @@ ollama run rust-qwen3-8-4b "Write a thread-safe lock-free ring buffer in Rust us
 Merge adapter weights into the base model and convert to GGUF format:
 
 ```bash
-# 1. Merge adapter into base weights
 uv run python scripts/11_export_unsloth.py \
   --model models/qwen3_8_4b_rust_lora \
   --base empero-ai/Qwen3.8-4B-Distill \
-  --output-dir models/qwen3_8_4b_merged
-
-# 2. Convert to GGUF
-python3 external/llama.cpp/convert_hf_to_gguf.py models/qwen3_8_4b_merged \
-  --outfile models/qwen3_8_4b_merged/qwen3.8-4b-f16.gguf \
-  --outtype f16
-
-# 3. Quantize to Q4_K_M for fast local inference
-llama-quantize \
-  models/qwen3_8_4b_merged/qwen3.8-4b-f16.gguf \
-  models/qwen3_8_4b_merged/qwen3.8-4b-UD-Q4_K_XL.gguf \
-  Q4_K_M
+  --mode gguf \
+  --quant q4_k_m \
+  --output-dir dist/qwen3.8-4b-rust-Q4_K_M \
+  --output-file qwen3.8-4b-rust-Q4_K_M.gguf \
+  --llama-cpp-dir external/llama.cpp \
+  --smoke-test
 ```
 
 ## 5. Troubleshooting & Verification

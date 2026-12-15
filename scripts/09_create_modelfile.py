@@ -17,7 +17,7 @@ import argparse
 import datetime
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -112,6 +112,35 @@ BASE_MODEL_METADATA: dict[str, dict[str, str]] = {
             "Recommended parameters: temperature=0.6, min_p=0.01, top_p=0.95."
         ),
     },
+    "nanbeige": {
+        "name": "Nanbeige 4.3 3B",
+        "reference": "Nanbeige/Nanbeige4.3-3B",
+        "gguf": "Nanbeige/Nanbeige4.3-3B",
+        "source_url": "https://huggingface.co/Nanbeige/Nanbeige4.3-3B",
+        "training_economics": (
+            "LoRA rank=16, alpha=16, optimizer=AdamW 8-bit on CUDA, "
+            "4-bit QLoRA on 12-24GB cards or bf16 on Apple Silicon."
+        ),
+        "notes": (
+            "Custom NanbeigeForCausalLM architecture with 22 physical decoder layers "
+            "executed over two loops. Use a llama.cpp backend with native nanbeige support. "
+            "The embedded tokenizer template supports thinking and non-thinking modes."
+        ),
+    },
+    "generic": {
+        "name": "Hugging Face base model",
+        "reference": "",
+        "gguf": "",
+        "source_url": "",
+        "training_economics": (
+            "Adapter settings are read from adapter_config.json; supply --base-model "
+            "with the full Hugging Face base identifier for an unregistered model."
+        ),
+        "notes": (
+            "The canonical GGUF exporter relies on the pinned llama.cpp converter. "
+            "The base tokenizer's embedded chat template is preserved."
+        ),
+    },
 }
 
 
@@ -174,8 +203,9 @@ def format_adapter_config(adapter_config: dict[str, object]) -> list[str]:
         if key in adapter_config:
             value = adapter_config[key]
             if isinstance(value, list):
+                values = cast(list[object], value)
                 parts.append(f"  {key}:")
-                parts.extend(yaml_list([str(v) for v in value], indent=4))
+                parts.extend(yaml_list([str(item) for item in values], indent=4))
             else:
                 parts.append(f"  {key}: {safe_yaml_scalar(value)}")
     return parts
@@ -186,9 +216,16 @@ def get_cutoff_date() -> str:
     cfg_file = Path(__file__).parent.parent / "config" / "cybersec.yaml"
     if not cfg_file.exists():
         raise FileNotFoundError(f"Missing required configuration file: {cfg_file}")
-    with open(cfg_file) as f:
-        cfg = yaml.safe_load(f) or {}
-    cutoff = cfg.get("metadata", {}).get("cutoff_date")
+    with cfg_file.open(encoding="utf-8") as stream:
+        raw_cfg: object = yaml.safe_load(stream) or {}
+    if not isinstance(raw_cfg, dict):
+        raise ValueError(f"Expected a mapping at the root of {cfg_file}")
+    cfg = cast(dict[str, Any], raw_cfg)
+    raw_metadata = cfg.get("metadata")
+    if not isinstance(raw_metadata, dict):
+        raise ValueError(f"metadata not found in {cfg_file}")
+    metadata = cast(dict[str, Any], raw_metadata)
+    cutoff = metadata.get("cutoff_date")
     if not cutoff:
         raise ValueError(f"cutoff_date not found in {cfg_file} under metadata.cutoff_date")
     return str(cutoff)
@@ -355,6 +392,25 @@ TEMPLATE """{{{{ if .System }}}}<|im_start|>system
 {{{{ .Response }}}}<|im_end|>"""
 SYSTEM """{system_prompt}"""
 '''
+    elif norm_key == "nanbeige":
+        return f'''FROM {base_reference}
+ADAPTER {adapter_filename}
+PARAMETER temperature 0.6
+PARAMETER top_p 0.95
+PARAMETER top_k 20
+PARAMETER min_p 0.0
+PARAMETER num_ctx 65536
+PARAMETER stop "<|im_start|>"
+PARAMETER stop "<|im_end|>"
+PARAMETER stop "<|endoftext|>"
+SYSTEM """{system_prompt}"""
+'''
+    elif norm_key == "generic":
+        return f'''FROM {base_reference}
+ADAPTER {adapter_filename}
+PARAMETER num_ctx 32768
+SYSTEM """{system_prompt}"""
+'''
     else:  # qwen 3.5 4b
         return f'''FROM {base_reference}
 ADAPTER {adapter_filename}
@@ -388,6 +444,8 @@ def create_modelfile(
 
     adapter_config = load_adapter_config(adapter_dir)
     base_metadata = get_base_metadata(base_key)
+    if not (base_override or base_metadata["reference"]):
+        raise ValueError("--base-model is required when --base generic is selected")
     output_path = output_path or adapter_dir
     output_path.mkdir(parents=True, exist_ok=True)
 
