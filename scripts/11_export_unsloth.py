@@ -46,7 +46,12 @@ from typing import Any, cast
 
 import yaml
 
-from scripts.gguf_export import DEFAULT_LLAMA_CPP_DIR, export_gguf, merge_lora_to_hf
+from scripts.gguf_export import (
+    DEFAULT_LLAMA_CPP_DIR,
+    export_gguf,
+    export_runtime_adapter,
+    merge_lora_to_hf,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -516,6 +521,7 @@ def export_gguf_unsloth(
     quantizer_path: Path | None = None,
     smoke_test: bool = False,
     cutoff_date: str | None = None,
+    runtime: str | None = None,
 ) -> None:
     """Merge LoRA and export through the architecture-neutral llama.cpp path."""
     cutoff_date = cutoff_date or get_cutoff_date()
@@ -554,6 +560,7 @@ def export_gguf_unsloth(
         llama_cpp_dir=llama_cpp_dir,
         quantizer_path=quantizer_path,
         smoke_test=smoke_test,
+        runtime=runtime,
     )
 
     system_prompt = (
@@ -609,6 +616,7 @@ def determine_output_dir(model_name: str, mode: str, explicit_output_dir: str) -
         return Path(explicit_output_dir)
     suffix_map = {
         "adapter": "adapter",
+        "adapter-gguf": "adapter_gguf",
         "gguf": "gguf",
         "merged-hf": "merged",
     }
@@ -620,8 +628,22 @@ def execute_export(
     args: argparse.Namespace, base_model: str, output_dir: Path, family: str
 ) -> None:
     """Dispatch export operation based on selected mode."""
+    if args.mode == "adapter-gguf":
+        export_runtime_adapter(
+            Path(args.model),
+            base_model,
+            args.base_gguf,
+            "rustingstrata",
+            Path(args.llama_cpp_dir),
+            output_dir / (args.output_file or "adapter.gguf"),
+        )
+        return
     cutoff_date = get_cutoff_date()
     if args.mode == "adapter":
+        if args.runtime:
+            export_runtime_adapter(
+                Path(args.model), base_model, args.base_gguf, args.runtime, Path(args.llama_cpp_dir)
+            )
         export_adapter_package(
             model_path=args.model,
             base_model=base_model,
@@ -653,6 +675,7 @@ def execute_export(
             llama_cpp_dir=Path(args.llama_cpp_dir),
             quantizer_path=Path(args.quantizer_path) if args.quantizer_path else None,
             smoke_test=args.smoke_test,
+            runtime=args.runtime,
             cutoff_date=cutoff_date,
         )
 
@@ -676,10 +699,16 @@ def main() -> None:
     parser.add_argument(
         "--mode",
         type=str,
-        choices=["merged-hf", "adapter", "gguf"],
+        choices=["merged-hf", "adapter", "gguf", "adapter-gguf"],
         default="merged-hf",
-        help="Export mode: 'merged-hf' (full HF weights), 'adapter' (standalone LoRA package), or 'gguf' (GGUF file)",
+        help="Full HF, PEFT directory, merged GGUF, or RustingStrata adapter-only GGUF",
     )
+    parser.add_argument(
+        "--runtime",
+        choices=["splash", "rustingstrata"],
+        help="Check dense Qwen compatibility during export (does not run inference)",
+    )
+    parser.add_argument("--base-gguf", type=Path, help="Matching unmerged GGUF for adapter checks")
     parser.add_argument(
         "--output-dir",
         type=str,
@@ -736,6 +765,23 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    if (
+        args.runtime
+        and args.mode != "gguf"
+        and (args.mode, args.runtime)
+        not in {
+            ("adapter", "splash"),
+            ("adapter-gguf", "rustingstrata"),
+        }
+    ):
+        parser.error(
+            "Use gguf for either runtime, adapter for Splash or adapter-gguf for RustingStrata"
+        )
+    separate = args.mode == "adapter-gguf" or (args.mode == "adapter" and args.runtime == "splash")
+    if separate != (args.base_gguf is not None):
+        parser.error("--base-gguf is required only for adapter-gguf or adapter --runtime splash")
+    if args.mode == "adapter-gguf" and args.smoke_test:
+        parser.error("--smoke-test requires a merged GGUF")
 
     model_path = Path(args.model)
     if not model_path.exists():

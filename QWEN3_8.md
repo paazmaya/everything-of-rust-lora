@@ -31,7 +31,7 @@ where $A \in \mathbb{R}^{r \times d_{in}}$ and $B \in \mathbb{R}^{d_{out} \times
 
 ### Universal 27B Adapter Compatibility
 
-To ensure the adapter can be loaded by **any** model using the Qwen 3.8 27B architecture (including instruct, base, and fine-tuned community variations), `train.py qwen3.8-27B` targets all 12 linear and attention projections:
+Use the exact training base and revision, including for community variants. Matching dimensions do not guarantee equivalent weights. See [Splash and RustingStrata export checks](QUANTIZIZE.md#local-runner-checks). `train.py qwen3.8-27B` targets all 12 linear and attention projections:
 
 1. **Full-Attention Projections (16 layers):** `q_proj`, `k_proj`, `v_proj`, `o_proj`
 2. **Linear-Attention Projections (48 layers):** `in_proj_a`, `in_proj_b`, `in_proj_qkv`, `in_proj_z`, `out_proj`

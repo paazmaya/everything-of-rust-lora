@@ -151,6 +151,10 @@ models/qwen3_5_4b_rust_lora/
 
 ## 6. Exporting, Quantization & Unsloth Studio Deployment
 
+For RustingStrata, follow the [local runner checks](QUANTIZIZE.md#local-runner-checks)
+with `ADAPTER=models/qwen3_5_4b_rust_lora`, the original Qwen3.5-4B GGUF and
+`--runtime rustingstrata` for merged export. Skip the Splash examples.
+
 ### Unsloth Specific Optimizations for Qwen 3.5 4B
 
 1. **Reasoning Activation in Compact Models:**

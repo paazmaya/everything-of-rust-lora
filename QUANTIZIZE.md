@@ -264,7 +264,7 @@ compress_lora_rank(Path("models/granite_rust_lora"), target_rank=16)
 
 ### Method C: Standalone GGUF Adapter Conversion (`convert_lora_to_gguf.py`)
 
-[llama.cpp](https://github.com/ggerganov/llama.cpp) provides `convert_lora_to_gguf.py` to turn a PEFT adapter into a standalone GGUF file. This file can be attached dynamically to _any_ quantized base model at inference time.
+[llama.cpp](https://github.com/ggml-org/llama.cpp) provides `convert_lora_to_gguf.py` to turn a PEFT adapter into a separate GGUF file. It needs a compatible loader and the **same unmerged training base**, not just the same architecture.
 
 ```bash
 # Clone llama.cpp if not already present
@@ -274,7 +274,7 @@ git clone https://github.com/ggerganov/llama.cpp.git external/llama.cpp
 python3 external/llama.cpp/convert_lora_to_gguf.py \
     models/granite_rust_lora \
     --outfile models/granite_rust_lora/granite_rust_adapter.gguf \
-    --base ibm-granite/granite-4.2-8b
+    --base-model-id ibm-granite/granite-4.2-8b
 ```
 
 You can now load a quantized $Q4\_K\_M$ base model and attach the LoRA on the fly:
@@ -283,9 +283,59 @@ You can now load a quantized $Q4\_K\_M$ base model and attach the LoRA on the fl
 llama-cli \
     -m models/granite-4.2-8b-Q4_K_M.gguf \
     --lora models/granite_rust_lora/granite_rust_adapter.gguf \
-    --lora-scaled 1.0 \
     -p "<|start_of_role|>user<|end_of_role|>Write a thread-safe Rust LRU cache.<|end_of_text|><|start_of_role|>assistant<|end_of_role|>"
 ```
+
+### Local runner checks
+
+See the [compatibility matrix](README.md#loading-a-local-model-in-splash-strata-or-rustingstrata).
+These examples use the Qwen3.8-27B recipe. Run from the project root. The script reads
+the HF base ID or local directory from the training metadata. Keep the same path and
+revision, including for community fine-tunes. `--base-gguf` is a separate, single-file
+GGUF of those original weights. Matching tensor shapes cannot prove weight identity.
+
+```bash
+ADAPTER=models/qwen3_8_27b_rust_lora
+BASE=/models/original.gguf
+
+# Merged: use --runtime rustingstrata instead to check that profile.
+uv run python scripts/11_export_unsloth.py --model "$ADAPTER" \
+  --mode gguf --runtime splash --output-dir dist --output-file rust.gguf
+splash serve --model local/rust --model-dir dist/rust.gguf --language-only
+rustingstrata chat --model dist/rust.gguf
+
+# Splash: keep adapter_config.json and adapter_model.safetensors together.
+uv run python scripts/11_export_unsloth.py --model "$ADAPTER" \
+  --mode adapter --runtime splash --base-gguf "$BASE" --output-dir dist/peft
+splash serve --model local/rust --model-dir "$BASE" --language-only --lora dist/peft
+
+# RustingStrata: convert only the LoRA, not the full model.
+uv run python scripts/11_export_unsloth.py --model "$ADAPTER" \
+  --mode adapter-gguf --base-gguf "$BASE" --output-dir dist
+rustingstrata chat --model "$BASE" --lora dist/adapter.gguf
+```
+
+Never add `--lora` to the merged model. Splash derives its tokenizer and config
+from the GGUF, not adjacent HF files. For offline startup, cache the matching
+[draft](https://github.com/incoai/splash/blob/main/docs/server.md) or supply
+`--draft-model /models/matching-draft --offline`. The draft is not inside the GGUF.
+
+The adapter-only conversion uses the same pinned llama.cpp checkout as merged export
+but needs only the Python converter and base config, not the quantizer or a runner.
+It requests F16 and checks output ranks, alpha and all mapped A/B shapes before
+publishing. The checks cover standard bias-free dense Qwen LoRA, not per-module
+rank/alpha overrides, DoRA or extra saved modules. rsLoRA is accepted only for Splash.
+Use a merged model for unsupported updates. The conservative checker accepts
+F32, F16, BF16, Q4_K, Q5_K, Q6_K and Q8_0 tensor types, including split and fused
+hybrid inputs. Other layouts may work but are not certified by these checks.
+
+For a runner-free converter test, set `LLAMA_CPP_DIR` to the pinned checkout and run
+`uv run pytest --no-cov tests/test_gguf_export.py`. For actual verification, record
+runner revision, base revision and quantization. Launch with only the listed files,
+check startup for skipped targets, and confirm chat stops correctly. Compare fixed
+prompts against base-only and merged runs, preferably using token scores. An unchanged
+answer alone does not prove the adapter was ignored. Allow for quantization differences
+and extra memory for RustingStrata's adapted weights. No runner inference was tested here.
 
 ### Deploying Standalone LoRAs in Ollama & Unsloth Studio
 

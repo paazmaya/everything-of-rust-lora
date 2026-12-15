@@ -144,6 +144,11 @@ Hardware profiles are managed in [qwen.py](lib/models/qwen.py):
 
 ## 4. Exporting & Deployment
 
+For [RustingStrata checks](QUANTIZIZE.md#local-runner-checks), use
+`ADAPTER=models/qwen3_8_4b_rust_lora`, the exact Distill base GGUF and
+`--runtime rustingstrata` for merged export. Its `qwen35` layout and inference
+remain unverified. Do not use the 27B weights or Splash commands.
+
 Once training is complete, the LoRA adapter can be merged and exported for Ollama, llama.cpp, or vLLM inference.
 
 ### Ollama Deployment

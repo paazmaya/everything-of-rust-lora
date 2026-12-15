@@ -645,6 +645,19 @@ the artifact names for the selected model.
 
 ## Phase 6: Quantization & Unsloth Studio Export
 
+### Loading a local model in Splash, Strata or RustingStrata
+
+| Runner | Merged model | Separate adapter |
+| --- | --- | --- |
+| [Splash](https://github.com/incoai/splash/blob/main/docs/models.md#lora-adapters) (Apple silicon) | Qwen3.8-27B GGUF | Original base GGUF plus a PEFT directory |
+| [Strata](https://github.com/Niko1221/Strata/blob/main/docs/TERMINAL_LAUNCH.md) | `strata launch --model-path FILE.gguf --no-tui` accepts custom builds of supported models, but no current recipe matches its [model list](https://github.com/Niko1221/Strata/blob/main/docs/MODELS.md) | No documented text LoRA option |
+| [RustingStrata](https://github.com/RustingStudio/RustingStrata/blob/main/docs/MODELS.md) | Dense `qwen35` candidates: Qwen3.5-4B and Qwen3.8-27B. Verify the 4B Distill layout independently. | Original base GGUF plus a [GGUF adapter](https://github.com/RustingStudio/RustingStrata/blob/main/docs/LORA.md) |
+
+These are **format checks, not inference results**. Qwen3.8-Flash-Next is not the dense
+27B or 4B model. Neither 4B recipe is a documented Splash target. Granite, Nanbeige,
+Nemotron, K2-Horizon and ALoDLM have no verified route here. Keep using the generic
+exports for other runtimes. See [local export and launch commands](QUANTIZIZE.md#local-runner-checks).
+
 For advanced quantization, standalone adapter compression, SVD rank reduction, and Unsloth Studio integration, see [QUANTIZIZE.md](QUANTIZIZE.md).
 
 ### Quick Unsloth Studio Export (Script 11)

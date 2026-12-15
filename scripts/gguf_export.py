@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import shutil
 import subprocess
 import sys
@@ -196,6 +198,10 @@ def _validate_source_dimensions(
         expected = config.get(config_name)
         if expected is None:
             continue
+        if architecture == "qwen35" and gguf_name == "vocab_size" and actual is None:
+            actual = len(metadata["tokenizer.ggml.tokens"])
+        if architecture == "qwen35" and gguf_name == "block_count" and actual is not None:
+            actual -= metadata.get("qwen35.nextn_predict_layers", 0)
         if actual is None:
             raise ValueError(f"GGUF is missing {architecture}.{gguf_name}")
         if actual != expected:
@@ -305,6 +311,378 @@ def validate_gguf(
     return metadata
 
 
+def check_base_identity(adapter_dir: Path, base_model: str) -> dict[str, Any]:
+    config = read_json(adapter_dir / "adapter_config.json")
+    manifest = adapter_dir / "manifest.json"
+    sources = [config.get("base_model_name_or_path")]
+    if manifest.is_file():
+        training = read_json(manifest)
+        sources.append(training.get("model_path"))
+        revision = training.get("model_revision")
+        if revision and config.get("revision") and revision != config["revision"]:
+            raise ValueError("Training manifest and adapter disagree on base revision")
+    for source in filter(None, sources):
+        if Path(source).resolve() != Path(base_model).resolve():
+            raise ValueError(f"Training base {source!r} differs from requested base {base_model!r}")
+    if not any(sources):
+        raise ValueError("No training base recorded in adapter or manifest")
+    logger.warning(
+        "Base name checked, not weight identity. Verify the training revision (%s) and GGUF source.",
+        config.get("revision") or "unknown",
+    )
+    return config
+
+
+def _check_base_gguf(
+    metadata: dict[str, Any], base_model: str, config: dict[str, Any], adapter_dir: Path
+) -> None:
+    if (
+        metadata.get("general.type", "model") != "model"
+        or metadata.get("general.finetune") == adapter_dir.name
+    ):
+        raise ValueError("Expected an unmerged base GGUF, not an adapter or this merged fine-tune")
+    source = metadata.get("general.source.url", "")
+    if not Path(base_model).is_dir() and source.startswith("https://huggingface.co/"):
+        if source.rstrip("/") != f"https://huggingface.co/{base_model}":
+            logger.warning("Verify GGUF source %s is a quantization of %s", source, base_model)
+    revision = config.get("revision")
+    if revision and metadata.get("general.source.revision") not in (None, revision):
+        raise ValueError("GGUF source revision differs from training base")
+
+
+def _check_qwen_profile(metadata: dict[str, Any], runtime: str) -> int:
+    if (
+        runtime not in {"splash", "rustingstrata"}
+        or metadata.get("general.architecture") != "qwen35"
+    ):
+        raise ValueError(f"No {runtime} profile for this architecture; expected dense qwen35")
+    fields = (
+        "block_count",
+        "embedding_length",
+        "context_length",
+        "attention.head_count",
+        "attention.head_count_kv",
+        "full_attention_interval",
+        "ssm.conv_kernel",
+        "ssm.state_size",
+        "ssm.group_count",
+        "ssm.time_step_rank",
+        "ssm.inner_size",
+    )
+    for field in fields:
+        value = _required_field(metadata, f"qwen35.{field}")
+        if not isinstance(value, int) or value <= 0:
+            raise ValueError(f"Invalid qwen35.{field}: {value!r}")
+    layers = metadata["qwen35.block_count"] - metadata.get("qwen35.nextn_predict_layers", 0)
+    hidden = metadata["qwen35.embedding_length"]
+    if layers <= 0:
+        raise ValueError("Invalid decoder layer count")
+    if runtime == "splash":
+        if (
+            layers,
+            hidden,
+            metadata["qwen35.attention.head_count"],
+            metadata["qwen35.attention.head_count_kv"],
+        ) != (64, 5120, 24, 4):
+            raise ValueError("Splash profile requires the dense Qwen3.8-27B layout")
+        if any(metadata.get(f"tokenizer.ggml.add_{token}_token") for token in ("bos", "eos")):
+            raise ValueError("Splash rejects automatic BOS/EOS insertion")
+    return layers
+
+
+def _check_qwen_tokenizer(metadata: dict[str, Any]) -> None:
+    if (metadata.get("tokenizer.ggml.model"), metadata.get("tokenizer.ggml.pre")) != (
+        "gpt2",
+        "qwen35",
+    ):
+        raise ValueError("Expected tokenizer profile gpt2/qwen35")
+    tokens = _required_field(metadata, "tokenizer.ggml.tokens")
+    _required_field(metadata, "tokenizer.ggml.merges")
+    if len(_required_field(metadata, "tokenizer.ggml.token_type")) != len(tokens):
+        raise ValueError("GGUF token_type length differs from vocabulary")
+    eos = _required_field(metadata, "tokenizer.ggml.eos_token_id")
+    for token_id in [
+        eos,
+        metadata.get("tokenizer.ggml.bos_token_id", eos),
+        *metadata.get("tokenizer.ggml.eog_token_ids", []),
+    ]:
+        if not isinstance(token_id, int) or not 0 <= token_id < len(tokens):
+            raise ValueError(f"Invalid special token ID: {token_id}")
+    if "<|im_start|>" not in tokens or "<|im_end|>" not in tokens:
+        raise ValueError("Missing Qwen chat delimiters")
+    if tokens.index("<|im_end|>") not in [eos, *metadata.get("tokenizer.ggml.eog_token_ids", [])]:
+        raise ValueError("Qwen chat end token is not a stop token")
+    if not metadata.get("tokenizer.chat_template"):
+        logger.warning("No embedded chat template; verify runtime chat formatting")
+
+
+def _compare_tokenizer(metadata: dict[str, Any], directory: Path) -> None:
+    template = directory / "chat_template.jinja"
+    config = directory / "tokenizer_config.json"
+    if config.is_file():
+        _validate_tokenizer_assets(metadata, read_json(config))
+    if template.is_file() and template.read_text(encoding="utf-8") != metadata.get(
+        "tokenizer.chat_template"
+    ):
+        raise ValueError(f"GGUF chat template differs from {template}")
+    tokenizer = directory / "tokenizer.json"
+    if not tokenizer.is_file():
+        return
+    data = read_json(tokenizer)
+    tokens = metadata["tokenizer.ggml.tokens"]
+    vocab = data["model"]["vocab"]
+    vocab.update({item["content"]: item["id"] for item in data.get("added_tokens", [])})
+    for token, index in vocab.items():
+        if not 0 <= index < len(tokens) or tokens[index] != token:
+            raise ValueError(f"GGUF token ID mismatch at {index} in {tokenizer}")
+    merges = [
+        " ".join(pair) if isinstance(pair, list) else pair for pair in data["model"]["merges"]
+    ]
+    if merges != metadata["tokenizer.ggml.merges"]:
+        raise ValueError(f"GGUF merges differ from {tokenizer}")
+
+
+def _check_hybrid_projections(
+    tensors: dict[str, tuple[int, ...]],
+    metadata: dict[str, Any],
+    layer: int,
+) -> None:
+    hidden = metadata["qwen35.embedding_length"]
+    inner = metadata["qwen35.ssm.inner_size"]
+    channels = inner + 2 * metadata["qwen35.ssm.group_count"] * metadata["qwen35.ssm.state_size"]
+    heads = metadata["qwen35.ssm.time_step_rank"]
+    prefix = f"blk.{layer}."
+    # Both loaders expose split row views of llama.cpp's fused input matrices.
+    for fused, first, second, rows, tail in (
+        ("attn_qkv_gate", "attn_qkv", "attn_gate", channels, inner),
+        ("ssm_beta_alpha", "ssm_beta", "ssm_alpha", heads, heads),
+    ):
+        name = f"{prefix}{fused}.weight"
+        if name in tensors:
+            if tensors[name] != (hidden, rows + tail):
+                raise ValueError(f"Invalid fused shape for {name}")
+            for part, size in ((first, rows), (second, tail)):
+                key = f"{prefix}{part}.weight"
+                if key in tensors:
+                    raise ValueError(f"Duplicate split and fused projections for {key}")
+                tensors[key] = (hidden, size)
+        for part, size in ((first, rows), (second, tail)):
+            key = f"{prefix}{part}.weight"
+            if tensors.get(key) != (hidden, size):
+                raise ValueError(f"Missing or invalid {key}")
+    if tensors.get(f"{prefix}ssm_out.weight") != (inner, hidden):
+        raise ValueError(f"Missing or invalid {prefix}ssm_out.weight")
+
+
+def validate_runtime_model(
+    path: Path,
+    metadata: dict[str, Any],
+    runtime: str,
+    adapter_dir: Path,
+    source_dir: Path | None = None,
+) -> dict[str, tuple[int, ...]]:
+    """Check the dense Qwen text layout. GGUF dimensions are input-first."""
+
+    layers = _check_qwen_profile(metadata, runtime)
+    hidden = metadata["qwen35.embedding_length"]
+    _check_qwen_tokenizer(metadata)
+    _compare_tokenizer(metadata, adapter_dir)
+    tokens = metadata["tokenizer.ggml.tokens"]
+    if source_dir:
+        _compare_tokenizer(metadata, source_dir)
+        config = read_json(source_dir / "config.json")
+        text = config.get("text_config", config)
+        for key, actual in {
+            "num_hidden_layers": layers,
+            "hidden_size": hidden,
+            "vocab_size": len(tokens),
+            "num_attention_heads": metadata["qwen35.attention.head_count"],
+            "num_key_value_heads": metadata["qwen35.attention.head_count_kv"],
+            "linear_num_key_heads": metadata["qwen35.ssm.group_count"],
+            "linear_num_value_heads": metadata["qwen35.ssm.time_step_rank"],
+            "linear_key_head_dim": metadata["qwen35.ssm.state_size"],
+            "linear_conv_kernel_dim": metadata["qwen35.ssm.conv_kernel"],
+            "max_position_embeddings": metadata["qwen35.context_length"],
+        }.items():
+            if text.get(key) != actual:
+                raise ValueError(f"GGUF differs from source text config: {key}")
+    return _check_decoder(path, metadata, layers)
+
+
+def _check_decoder(path: Path, metadata: dict[str, Any], layers: int) -> dict[str, tuple[int, ...]]:
+    from gguf import GGUFReader
+
+    hidden = metadata["qwen35.embedding_length"]
+    tokens = metadata["tokenizer.ggml.tokens"]
+    tensors: dict[str, tuple[int, ...]] = {}
+    for tensor in GGUFReader(path).tensors:
+        if tensor.tensor_type.name not in {"F32", "F16", "BF16", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}:
+            raise ValueError(f"Unchecked tensor type {tensor.tensor_type.name} for {tensor.name}")
+        tensors[tensor.name] = tuple(map(int, tensor.shape))
+    if tensors.get("token_embd.weight") != (hidden, len(tokens)):
+        raise ValueError("Invalid or missing token_embd.weight")
+    recurrent = metadata.get("qwen35.attention.recurrent_layers")
+    if recurrent is not None and len(recurrent) != metadata["qwen35.block_count"]:
+        raise ValueError("Invalid recurrent layer mask length")
+    for i in range(layers):
+        linear = (
+            recurrent[i]
+            if recurrent is not None
+            else (i + 1) % metadata["qwen35.full_attention_interval"]
+        )
+        if linear:
+            _check_hybrid_projections(tensors, metadata, i)
+        attention = () if linear else ("attn_q", "attn_k", "attn_v", "attn_output")
+        for part in ("ffn_gate", "ffn_up", "ffn_down", *attention):
+            name = f"blk.{i}.{part}.weight"
+            shape = tensors.get(name, ())
+            if len(shape) != 2 or hidden not in shape:
+                raise ValueError(f"Missing or invalid {name}")
+    return tensors
+
+
+def _check_lora_config(config: dict[str, Any], runtime: str) -> int:
+    if config.get("peft_type") != "LORA" or config.get("bias", "none") != "none":
+        raise ValueError("Expected bias-free PEFT LoRA")
+    for key in (
+        "use_dora",
+        "fan_in_fan_out",
+        "modules_to_save",
+        "lora_bias",
+        "target_parameters",
+        "rank_pattern",
+        "alpha_pattern",
+        "alora_invocation_tokens",
+        "use_qalora",
+    ):
+        if config.get(key):
+            raise ValueError(f"Unsupported LoRA option {key}; use merged GGUF")
+    if runtime == "rustingstrata" and config.get("use_rslora"):
+        raise ValueError("rsLoRA scaling cannot be preserved; use merged GGUF")
+    if config.get("init_lora_weights", True) not in (
+        True,
+        False,
+        "gaussian",
+        "eva",
+        "orthogonal",
+        "mica",
+        "nora",
+    ):
+        raise ValueError("Convert to standard LoRA before export")
+    rank, alpha = config["r"], config["lora_alpha"]
+    if type(rank) is not int or rank < 1 or (runtime == "splash" and rank > 256):
+        raise ValueError(f"Invalid LoRA rank {rank}")
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError("Invalid LoRA alpha")
+    return rank
+
+
+def validate_peft(
+    adapter_dir: Path,
+    config: dict[str, Any],
+    tensors: dict[str, tuple[int, ...]],
+    layers: int,
+    runtime: str,
+) -> dict[str, tuple[int, ...]]:
+    """Return the exact GGUF A/B inventory expected from a standard PEFT adapter."""
+    from gguf import MODEL_ARCH, get_tensor_name_map
+    from safetensors import safe_open
+
+    rank = _check_lora_config(config, runtime)
+    names = get_tensor_name_map(MODEL_ARCH.QWEN35, layers)
+    expected: dict[str, tuple[int, ...]] = {}
+    with safe_open(adapter_dir / "adapter_model.safetensors", framework="pt") as weights:
+        keys = set(weights.keys())
+        if not keys:
+            raise ValueError("Empty LoRA adapter")
+        for key in keys:
+            match = re.fullmatch(
+                r"(?:base_model\.model\.)?(?:model\.(?:language_model\.)?)?"
+                r"(layers\.\d+\.(?:self_attn\.[qkvo]_proj|linear_attn\.(?:in_proj_(?:qkv|[zab])|out_proj)|mlp\.(?:gate|up|down)_proj))\.lora_([AB])\.weight",
+                key,
+            )
+            if not match:
+                raise ValueError(f"Unsupported LoRA tensor {key}")
+            module, side = match.groups()
+            target = names.get_name(f"model.{module}.weight", try_suffixes=(".weight",))
+            if not target or target not in tensors:
+                raise ValueError(f"No matching base projection for {key}; use merged GGUF")
+            width, height = tensors[target]
+            shape = (width, rank) if side == "A" else (rank, height)
+            matrix = weights.get_slice(key)
+            if (
+                matrix.get_dtype() not in {"F32", "BF16", "F16"}
+                or tuple(matrix.get_shape()) != shape[::-1]
+            ):
+                raise ValueError(f"Invalid dtype or shape for {key}; expected {shape[::-1]}")
+            dest = f"{target}.lora_{side.lower()}"
+            if dest in expected or not all(
+                key.replace(f".lora_{side}.", f".lora_{s}.") in keys for s in "AB"
+            ):
+                raise ValueError(f"Duplicate or incomplete LoRA pair for {key}")
+            expected[dest] = shape
+    return expected
+
+
+def export_runtime_adapter(
+    adapter_dir: Path,
+    base_model: str,
+    base_gguf: Path,
+    runtime: str,
+    llama_cpp_dir: Path,
+    output: Path | None = None,
+) -> None:
+    from gguf import GGUFReader
+
+    config = check_base_identity(adapter_dir, base_model)
+    metadata = inspect_gguf(base_gguf)
+    _check_base_gguf(metadata, base_model, config, adapter_dir)
+    tensors = validate_runtime_model(base_gguf, metadata, runtime, adapter_dir)
+    expected = validate_peft(adapter_dir, config, tensors, metadata["qwen35.block_count"], runtime)
+    if runtime == "splash":
+        return
+    if output is None or output.suffix != ".gguf" or output.resolve() == base_gguf.resolve():
+        raise ValueError("Choose a separate .gguf output for the adapter")
+    converter, _ = resolve_llama_cpp_tools(llama_cpp_dir, needs_quantizer=False)
+    converter = converter.with_name("convert_lora_to_gguf.py")
+    if not converter.is_file():
+        raise FileNotFoundError(converter)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        candidate = Path(temp) / "adapter.gguf"
+        run_command(
+            [
+                sys.executable,
+                str(converter),
+                "--base" if Path(base_model).is_dir() else "--base-model-id",
+                base_model,
+                "--outtype",
+                "f16",
+                "--outfile",
+                str(candidate),
+                str(adapter_dir),
+            ]
+        )
+        result = inspect_gguf(candidate)
+        if (
+            result.get("general.type"),
+            result.get("adapter.type"),
+            result.get("general.architecture"),
+        ) != ("adapter", "lora", "qwen35"):
+            raise ValueError("Incorrect GGUF adapter type or architecture")
+        if not math.isclose(
+            _required_field(result, "adapter.lora.alpha"), config["lora_alpha"], rel_tol=1e-6
+        ):
+            raise ValueError("GGUF adapter alpha mismatch")
+        reader = GGUFReader(candidate)
+        actual = {t.name: tuple(map(int, t.shape)) for t in reader.tensors}
+        if actual != expected or len(reader.tensors) != len(expected):
+            raise ValueError("GGUF adapter projection or shape mismatch; use merged GGUF")
+        del reader
+        candidate.replace(output)
+    logger.info("Validated adapter GGUF: %s", output)
+
+
 def export_gguf(
     *,
     adapter_dir: Path,
@@ -317,9 +695,12 @@ def export_gguf(
     llama_cpp_dir: Path = DEFAULT_LLAMA_CPP_DIR,
     quantizer_path: Path | None = None,
     smoke_test: bool = False,
+    runtime: str | None = None,
 ) -> dict[str, Any]:
     """Merge an adapter, convert it with llama.cpp, quantize it, and validate it."""
     del max_seq_length  # Reserved for a shared future command/API contract.
+    if runtime:
+        check_base_identity(adapter_dir, base_model)
     output_file = output_file.resolve()
     output_file.parent.mkdir(parents=True, exist_ok=True)
     quant_lower = quant.lower()
@@ -390,6 +771,8 @@ def export_gguf(
             model_name=output_file.stem,
             quant=quant_lower,
         )
+        if runtime:
+            validate_runtime_model(output_file, metadata, runtime, adapter_dir, merged_dir)
 
     if smoke_test:
         cli_candidates = [
