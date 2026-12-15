@@ -303,7 +303,7 @@ def test_missing_probe_ids_or_eos_fail(setup_probe):
 
 
 def test_prompt_formats_match_the_trainers():
-    from train_k2_horizon import format_k2_prompts
+    from lib.models.k2_horizon import format_k2_prompts
 
     for formatter in (format_chatml_prompts, format_alpaca_prompts, format_k2_prompts):
         prompt = format_probe_prompt("Question?", formatter)

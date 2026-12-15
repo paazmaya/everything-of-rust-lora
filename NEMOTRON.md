@@ -9,7 +9,7 @@ This document provides comprehensive guidance for training a LoRA adapter on NVI
 Before training, validate that your setup is correct without starting training:
 
 ```bash
-uv run python train_nemotron3_nano.py --dry-run
+uv run python train.py nemotron3-nano-4B --dry-run
 ```
 
 This checks:
@@ -23,7 +23,7 @@ This checks:
 ### Default Training
 
 ```bash
-uv run python train_nemotron3_nano.py
+uv run python train.py nemotron3-nano-4B
 ```
 
 Uses RTX 4070 hardware profile with default settings:
@@ -51,13 +51,13 @@ The script includes predefined profiles optimized for different GPUs. Select via
 
 ```bash
 # RTX 6000 (24GB)
-uv run python train_nemotron3_nano.py --hardware-profile rtx6000
+uv run python train.py nemotron3-nano-4B --hardware-profile rtx6000
 
 # A100 (40GB)
-uv run python train_nemotron3_nano.py --hardware-profile a100
+uv run python train.py nemotron3-nano-4B --hardware-profile a100
 
 # Development (minimal resources)
-uv run python train_nemotron3_nano.py --hardware-profile dev
+uv run python train.py nemotron3-nano-4B --hardware-profile dev
 ```
 
 ### Override Profile Settings
@@ -66,13 +66,13 @@ Use CLI arguments to override hardware profile defaults:
 
 ```bash
 # Use rtx4070 profile but with larger batch size
-uv run python train_nemotron3_nano.py --hardware-profile rtx4070 --batch-size 2
+uv run python train.py nemotron3-nano-4B --hardware-profile rtx4070 --batch-size 2
 
 # Use A100 profile but with custom learning rate
-uv run python train_nemotron3_nano.py --hardware-profile a100 --learning-rate 1e-4
+uv run python train.py nemotron3-nano-4B --hardware-profile a100 --learning-rate 1e-4
 
 # Mix and match
-uv run python train_nemotron3_nano.py \
+uv run python train.py nemotron3-nano-4B \
   --hardware-profile rtx6000 \
   --max-seq-length 4096 \
   --num-epochs 5
@@ -80,7 +80,7 @@ uv run python train_nemotron3_nano.py \
 
 ## Inline Configuration & Hardware Profiles
 
-The training script defines all defaults and hardware profiles inline in [train_nemotron3_nano.py](train_nemotron3_nano.py), eliminating external YAML configuration files.
+Hardware profiles are defined in [nemotron3_nano.py](lib/models/nemotron3_nano.py).
 
 ### Key Configuration Constants
 
@@ -128,7 +128,7 @@ The training script defines all defaults and hardware profiles inline in [train_
 ### Example 1: Default Training (RTX 4070)
 
 ```bash
-uv run python train_nemotron3_nano.py
+uv run python train.py nemotron3-nano-4B
 ```
 
 ✅ Checks CUDA, GPU memory, dependencies, data schema
@@ -144,7 +144,7 @@ uv run python train_nemotron3_nano.py
 wandb login
 
 # Then train with tracking
-uv run python train_nemotron3_nano.py \
+uv run python train.py nemotron3-nano-4B \
   --wandb-project rust-lora \
   --wandb-entity your-team-name
 ```
@@ -156,20 +156,20 @@ Enables detailed experiment tracking in Weights & Biases.
 If training was interrupted (e.g., via `Ctrl+C` or system sleep), resume from the latest checkpoint:
 
 ```bash
-uv run python train_nemotron3_nano.py --resume
+uv run python train.py nemotron3-nano-4B --resume
 ```
 
 Or resume from a specific checkpoint:
 
 ```bash
-uv run python train_nemotron3_nano.py \
+uv run python train.py nemotron3-nano-4B \
   --resume-from-checkpoint models/nemotron3_nano_rust_lora/checkpoints/checkpoint-50
 ```
 
 ### Example 4: Custom Hyperparameters
 
 ```bash
-uv run python train_nemotron3_nano.py \
+uv run python train.py nemotron3-nano-4B \
   --hardware-profile rtx6000 \
   --batch-size 4 \
   --max-seq-length 2048 \
@@ -184,7 +184,7 @@ uv run python train_nemotron3_nano.py \
 For local Nemotron models or custom variants:
 
 ```bash
-uv run python train_nemotron3_nano.py \
+uv run python train.py nemotron3-nano-4B \
   --model-path /path/to/local/model \
   --trust-remote-code
 ```
@@ -200,7 +200,7 @@ pip install mamba-ssm
 For testing on limited hardware:
 
 ```bash
-uv run python train_nemotron3_nano.py \
+uv run python train.py nemotron3-nano-4B \
   --hardware-profile dev \
   --data-file data/datasets/train_mini.jsonl
 ```
@@ -418,13 +418,13 @@ The script auto-detects model variants:
 
 ```bash
 # Nemotron 3 Nano (base)
-uv run python train_nemotron3_nano.py  # Uses default NVIDIA/Nemotron-3-Nano-4B
+uv run python train.py nemotron3-nano-4B  # Uses default NVIDIA/Nemotron-3-Nano-4B
 
 # Nemotron 3 Nano Instruct
-uv run python train_nemotron3_nano.py --model-path NVIDIA/Nemotron-3-Nano-4B-Instruct
+uv run python train.py nemotron3-nano-4B --model-path NVIDIA/Nemotron-3-Nano-4B-Instruct
 
 # Nemotron 3.5 Lightning (not recommended, requires H100 GPUs)
-uv run python train_nemotron3_nano.py --model-path NVIDIA/Nemotron-3.5-Lightning-30B
+uv run python train.py nemotron3-nano-4B --model-path NVIDIA/Nemotron-3.5-Lightning-30B
 ```
 
 The `manifest.json` will show which variant was trained.
@@ -464,7 +464,7 @@ Enable Weights & Biases for advanced experiment tracking:
 wandb login
 
 # Train with tracking
-uv run python train_nemotron3_nano.py \
+uv run python train.py nemotron3-nano-4B \
   --wandb-project rust-lora \
   --wandb-entity your-team
 ```
@@ -541,7 +541,7 @@ For complete quantization analysis and Dynamic 3.0 benchmarks, see [QUANTIZIZE.m
 Refer to the in-script docstrings:
 
 ```bash
-uv run python train_nemotron3_nano.py --help
+uv run python train.py nemotron3-nano-4B --help
 ```
 
-Or check the source code comments in `train_nemotron3_nano.py` for detailed implementation notes.
+See the [model registry](lib/models/__init__.py) for training defaults.

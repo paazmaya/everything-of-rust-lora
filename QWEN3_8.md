@@ -31,7 +31,7 @@ where $A \in \mathbb{R}^{r \times d_{in}}$ and $B \in \mathbb{R}^{d_{out} \times
 
 ### Universal 27B Adapter Compatibility
 
-To ensure the adapter can be loaded by **any** model using the Qwen 3.8 27B architecture (including instruct, base, and fine-tuned community variations), `train_qwen3_8.py` targets all 12 linear and attention projections:
+To ensure the adapter can be loaded by **any** model using the Qwen 3.8 27B architecture (including instruct, base, and fine-tuned community variations), `train.py qwen3.8-27B` targets all 12 linear and attention projections:
 
 1. **Full-Attention Projections (16 layers):** `q_proj`, `k_proj`, `v_proj`, `o_proj`
 2. **Linear-Attention Projections (48 layers):** `in_proj_a`, `in_proj_b`, `in_proj_qkv`, `in_proj_z`, `out_proj`
@@ -44,7 +44,7 @@ To ensure the adapter can be loaded by **any** model using the Qwen 3.8 27B arch
 Validate your environment, Metal Performance Shaders (MPS), dependencies, and dataset integrity:
 
 ```bash
-uv run python train_qwen3_8.py --dry-run
+uv run python train.py qwen3.8-27B --dry-run
 ```
 
 This verifies:
@@ -59,7 +59,7 @@ This verifies:
 Run with the default macOS profile (`mac_48gb`):
 
 ```bash
-uv run python train_qwen3_8.py
+uv run python train.py qwen3.8-27B
 ```
 
 This trains with:
@@ -90,7 +90,7 @@ hf download DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensor
   model-00001-of-00012.safetensors
 # Then download the rest 11 safetensors files one by one
 
-uv run python train_qwen3_8.py --model-path ./models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU
+uv run python train.py qwen3.8-27B --model-path ./models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU
 ```
 
 ### Step 3: Resuming an Interrupted Run
@@ -98,7 +98,7 @@ uv run python train_qwen3_8.py --model-path ./models/DavidAU__Qwen3.8-27B-TURBO-
 If training is stopped or interrupted (e.g., via `Ctrl+C` or system sleep), simply add `--resume`:
 
 ```bash
-uv run python train_qwen3_8.py --resume
+uv run python train.py qwen3.8-27B --resume
 ```
 
 The script automatically detects the latest checkpoint directory (`checkpoint-<step>`) and resumes optimizer, scheduler, and model states from that exact point.
@@ -106,12 +106,12 @@ The script automatically detects the latest checkpoint directory (`checkpoint-<s
 To resume from a specific checkpoint:
 
 ```bash
-uv run python train_qwen3_8.py --resume-from-checkpoint models/qwen3_8_27b_rust_lora/checkpoints/checkpoint-50
+uv run python train.py qwen3.8-27B --resume-from-checkpoint models/qwen3_8_27b_rust_lora/checkpoints/checkpoint-50
 ```
 
 ## 2. Hardware Profiles
 
-`train_qwen3_8.py` provides built-in hardware profiles via `--hardware-profile`:
+`train.py qwen3.8-27B` provides built-in hardware profiles via `--hardware-profile`:
 
 | Profile        | Platform / GPU    | Memory      | Batch Size | Grad Accum | Effective Batch | Max Seq Len | Mode           | Notes                     |
 | :------------- | :---------------- | :---------- | :--------- | :--------- | :-------------- | :---------- | :------------- | :------------------------ |
@@ -125,16 +125,16 @@ uv run python train_qwen3_8.py --resume-from-checkpoint models/qwen3_8_27b_rust_
 
 ```bash
 # Default Mac profile
-uv run python train_qwen3_8.py
+uv run python train.py qwen3.8-27B
 
 # Quick iteration test on Mac (256 sequence length)
-uv run python train_qwen3_8.py --hardware-profile mac_dev
+uv run python train.py qwen3.8-27B --hardware-profile mac_dev
 
 # Resuming interrupted run
-uv run python train_qwen3_8.py --resume
+uv run python train.py qwen3.8-27B --resume
 
 # Training on an 80GB GPU node
-uv run python train_qwen3_8.py --hardware-profile a100_80gb
+uv run python train.py qwen3.8-27B --hardware-profile a100_80gb
 ```
 
 ## 3. macOS Optimization Details

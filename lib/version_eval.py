@@ -10,17 +10,21 @@ import hashlib
 import importlib.metadata
 import json
 import logging
+import math
 import re
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .coding_eval import IMAGE, TESTS, check_rust
 from .config import DEFAULT_BENCHMARK_FILE
-from .dataset import CHATML_PROMPT_TEMPLATE, DEFAULT_RUST_SYSTEM_PROMPT
+from .dataset import DEFAULT_RUST_SYSTEM_PROMPT, format_chatml_prompts, format_probe_prompt
 
 logger = logging.getLogger("rust_lora.version_eval")
 BASE_DIR = Path(__file__).resolve().parent.parent
 BENCHMARK_FILE = BASE_DIR / DEFAULT_BENCHMARK_FILE
+EXTENSION = BENCHMARK_FILE.with_name("rust_extension_v3.jsonl")
 RUBRIC_VERSION = 2
 CATEGORIES = {"consecutive_diff", "reverse_lookup", "edition_guide", "msrv_check"}
 VERSION_RE = re.compile(r"(?<![\w.])(1\.\d+)(?:\.(\d+))?(?!\w|\.\d)")
@@ -109,6 +113,14 @@ def review_checks(text: str, item: dict[str, Any]) -> list[str]:
 
 
 def score_item(response: str, item: dict[str, Any]) -> dict[str, Any]:
+    if item["type"] == "coding":
+        outcome = check_rust(item["id"], response)
+        return {
+            "coding_status": outcome,
+            "rubric_pass": outcome == "passed",
+            "fact_coverage": None,
+            "review_reasons": ["unverified"] if outcome == "unverified" else [],
+        }
     text = normalize(response.replace(item["question"], ""))
     matched = [
         fact["id"]
@@ -161,8 +173,9 @@ def validate_facts(item: dict[str, Any]) -> None:
         raise ValueError(f"{item['id']}: duplicate fact IDs")
 
 
-def validate_item(item: dict[str, Any]) -> None:
-    if item.get("type") not in CATEGORIES or item.get("benchmark_version") != RUBRIC_VERSION:
+def validate_item(item: dict[str, Any], version: int = RUBRIC_VERSION) -> None:
+    categories = CATEGORIES | {"coding"} if version == 3 else CATEGORIES
+    if item.get("type") not in categories or item.get("benchmark_version") != version:
         raise ValueError(f"{item['id']}: invalid category or benchmark version")
     if not isinstance(item.get("question_revision"), int) or item["question_revision"] < 1:
         raise ValueError(f"{item['id']}: invalid question revision")
@@ -172,6 +185,10 @@ def validate_item(item: dict[str, Any]) -> None:
         or not all(isinstance(url, str) and url.startswith("https://") for url in item["sources"])
     ):
         raise ValueError(f"{item['id']}: source URLs required")
+    if item["type"] == "coding":
+        if item["id"] not in TESTS:
+            raise ValueError("Missing fixed Rust harness")
+        return
     validate_facts(item)
     validate_optional_fields(item)
     if item["type"] == "reverse_lookup" and not re.fullmatch(
@@ -198,7 +215,9 @@ def validate_optional_fields(item: dict[str, Any]) -> None:
         raise ValueError(f"{item['id']}: invalid required_version")
 
 
-def load_benchmark(path: Path = BENCHMARK_FILE) -> list[dict[str, Any]]:
+def load_benchmark(
+    path: Path = BENCHMARK_FILE, version: int = RUBRIC_VERSION
+) -> list[dict[str, Any]]:
     items = []
     seen: set[str] = set()
     for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -213,7 +232,7 @@ def load_benchmark(path: Path = BENCHMARK_FILE) -> list[dict[str, Any]]:
         if item["id"] in seen:
             raise ValueError(f"Duplicate benchmark ID: {item['id']}")
         seen.add(item["id"])
-        validate_item(item)
+        validate_item(item, version)
         items.append(item)
     if not items:
         raise ValueError(f"Empty benchmark: {path}")
@@ -221,26 +240,33 @@ def load_benchmark(path: Path = BENCHMARK_FILE) -> list[dict[str, Any]]:
 
 
 def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
-    eligible = [r for r in results if r.get("status") != "requires_regeneration"]
+    eligible = [
+        r
+        for r in results
+        if r.get("status") != "requires_regeneration" and r.get("coding_status") != "unverified"
+    ]
 
     def metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         count = len(rows)
+        facts = [r["fact_coverage"] for r in rows if r["fact_coverage"] is not None]
         return {
             "count": count,
             "rubric_pass_count": sum(r["rubric_pass"] for r in rows),
             "rubric_pass_rate": sum(r["rubric_pass"] for r in rows) / count if count else None,
-            "average_fact_coverage": sum(r["fact_coverage"] for r in rows) / count
-            if count
-            else None,
+            "average_fact_coverage": sum(facts) / len(facts) if facts else None,
+            "truncated": sum(r.get("finish_reason") == "length" for r in rows),
             "review_count": sum(bool(r["review_reasons"]) for r in rows),
         }
 
     return {
         **metrics(eligible),
-        "requires_regeneration": len(results) - len(eligible),
+        "requires_regeneration": sum(r.get("status") == "requires_regeneration" for r in results),
+        "coding_outcomes": dict(
+            Counter(r["coding_status"] for r in results if "coding_status" in r)
+        ),
         "categories": {
             category: metrics([r for r in eligible if r["type"] == category])
-            for category in sorted(CATEGORIES)
+            for category in sorted(CATEGORIES | {r["type"] for r in results})
         },
         "limitations": "Rubric passes are not semantic truth guarantees; inspect extra claims and paraphrases manually.",
     }
@@ -306,11 +332,17 @@ def audit_dataset(directory: Path, items: list[dict[str, Any]]) -> dict[str, Any
     for name in ("train", "val"):
         question_hits: Counter[str] = Counter()
         reference_hits: Counter[str] = Counter()
+        leaked_versions = 0
         rows = 0
         with (directory / f"{name}.jsonl").open(encoding="utf-8") as f:
             for line in f:
                 row = json.loads(line)
                 rows += 1
+                if (
+                    "in which rust version" in row["instruction"].lower()
+                    and "target rust version:" in row.get("input", "").lower()
+                ):
+                    leaked_versions += 1
                 question = questions.get(normalize(row["instruction"]))
                 reference = references.get(normalize(row["output"]))
                 if question:
@@ -319,18 +351,19 @@ def audit_dataset(directory: Path, items: list[dict[str, Any]]) -> dict[str, Any
                     reference_hits[reference] += 1
         report[name] = {
             "rows": rows,
+            "reverse_lookup_version_leaks": leaked_versions,
             "exact_normalized_question_hits": dict(question_hits),
             "exact_normalized_reference_hits": dict(reference_hits),
         }
     return report
 
 
-def build_prompt(question: str) -> str:
-    return CHATML_PROMPT_TEMPLATE.format(
-        system_prompt=DEFAULT_RUST_SYSTEM_PROMPT,
-        user_message=question,
-        assistant_message="",
-    ).removesuffix("<|im_end|>")
+def build_prompt(question: str, model_name: str | None = None) -> str:
+    from .models import MODELS
+
+    return format_probe_prompt(
+        question, MODELS[model_name].formatter if model_name else format_chatml_prompts
+    )
 
 
 def decode_completion(
@@ -363,6 +396,8 @@ def evaluate_model(
     load_in_4bit: bool = True,
     batch_size: int = 4,
     max_new_tokens: int = 256,
+    model_name: str | None = None,
+    paired: bool = False,
 ) -> dict[str, Any]:
     if not items or batch_size < 1 or max_new_tokens < 1:
         raise ValueError("Nonempty items and positive batch/token limits required")
@@ -393,11 +428,108 @@ def evaluate_model(
 
         model = PeftModel.from_pretrained(model, adapter_path)
     model.eval()
+
+    def report(path: str | None) -> dict[str, Any]:
+        return {
+            "model_path": model_path,
+            "adapter_path": path,
+            "load_in_4bit": quantized,
+            "generation": {
+                "batch_size": batch_size,
+                "max_new_tokens": max_new_tokens,
+                "do_sample": False,
+                "num_beams": 1,
+                "eos_token_id": tokenizer.eos_token_id,
+                "prompt_format": model_name or "training_chatml",
+                "prompt_template": build_prompt("{question}", model_name),
+                "system_prompt": None
+                if model_name and model_name.startswith("granite")
+                else DEFAULT_RUST_SYSTEM_PROMPT,
+                "device": str(model.device),
+            },
+            "packages": {
+                name: importlib.metadata.version(name) for name in ("torch", "transformers", "peft")
+            },
+            "results": generate_rows(
+                model, tokenizer, items, batch_size, max_new_tokens, model_name
+            ),
+        }
+
+    if not paired:
+        return report(adapter_path)
+    return paired_reports(model, tokenizer, adapter_path, items[0], model_name, report)
+
+
+def paired_reports(
+    model: Any,
+    tokenizer: Any,
+    adapter_path: str | None,
+    item: dict[str, Any],
+    model_name: str | None,
+    report: Callable[[str | None], dict[str, Any]],
+) -> dict[str, Any]:
+    import torch
+
+    if not adapter_path or not model.active_adapters:
+        raise ValueError("Paired evaluation requires an active adapter")
+    status = model.get_model_status()
+    if (
+        status.enabled is not True
+        or status.merged_adapters
+        or not status.num_adapter_layers
+        or status.active_adapters != model.active_adapters
+    ):
+        raise ValueError("Expected enabled, unmerged adapter layers")
+    probe = tokenizer(
+        [build_prompt(item["question"], model_name)], return_tensors="pt", add_special_tokens=False
+    ).to(model.device)
+
+    def logits() -> Any:
+        with torch.no_grad():
+            return model(**probe).logits[0, -1].float().cpu().clone()
+
+    with model.disable_adapter():
+        if model.get_model_status().enabled is not False:
+            raise ValueError("Adapter did not switch off for the base comparison")
+        baseline = logits()
+        noise = (baseline - logits()).abs().max().item()
+        base = report(None)
+    if model.get_model_status().enabled is not True:
+        raise ValueError("Adapter did not reactivate after the base comparison")
+    delta = (baseline - logits()).abs().max().item()
+    if not all(map(math.isfinite, (delta, noise))):
+        raise ValueError("Non-finite adapter probe")
+    active = model.active_adapters
+    return {
+        "base": base,
+        "adapter": report(adapter_path),
+        "probe": {
+            "id": item["id"],
+            "active_adapters": active,
+            "layers": status.num_adapter_layers,
+            "adapter_base": model.peft_config[active[0]].base_model_name_or_path,
+            "max_logit_delta": delta,
+            "repeat_noise": noise,
+            "activity": "detected" if delta > max(1e-6, 3 * noise) else "inconclusive",
+        },
+    }
+
+
+def generate_rows(
+    model: Any,
+    tokenizer: Any,
+    items: list[dict[str, Any]],
+    batch_size: int,
+    max_new_tokens: int,
+    model_name: str | None,
+) -> list[dict[str, Any]]:
+    import torch
+
     results = []
     for start in range(0, len(items), batch_size):
         batch = items[start : start + batch_size]
         inputs = tokenizer(
-            [build_prompt(item["question"]) for item in batch],
+            [build_prompt(item["question"], model_name) for item in batch],
             return_tensors="pt",
             padding=True,
             add_special_tokens=False,
@@ -428,25 +560,7 @@ def evaluate_model(
                 result["review_reasons"].append("output_token_limit")
                 result["rubric_pass"] = False
             results.append(result)
-    return {
-        "model_path": model_path,
-        "adapter_path": adapter_path,
-        "load_in_4bit": quantized,
-        "generation": {
-            "batch_size": batch_size,
-            "max_new_tokens": max_new_tokens,
-            "do_sample": False,
-            "num_beams": 1,
-            "eos_token_id": tokenizer.eos_token_id,
-            "prompt_format": "training_chatml",
-            "system_prompt": DEFAULT_RUST_SYSTEM_PROMPT,
-            "device": str(model.device),
-        },
-        "packages": {
-            name: importlib.metadata.version(name) for name in ("torch", "transformers", "peft")
-        },
-        "results": results,
-    }
+    return results
 
 
 def write_report(path: Path, payload: dict[str, Any]) -> None:
@@ -486,23 +600,56 @@ def compare_reports(base: dict[str, Any], adapter: dict[str, Any]) -> dict[str, 
         raise ValueError("Comparison requires identical complete, unique ID sets")
     paired = {r["id"]: r for r in right}
     changes = []
+    by_category: dict[str, Counter[str]] = {}
     for row in left:
         other = paired[row["id"]]
         if row["question"] != other["question"] or row["type"] != other["type"]:
             raise ValueError(f"Question mismatch: {row['id']}")
+        changed = (
+            row.get("response") != other.get("response")
+            if "response" in row and "response" in other
+            else None
+        )
+        verified = "unverified" not in (row.get("coding_status"), other.get("coding_status"))
+        delta = int(other["rubric_pass"]) - int(row["rubric_pass"]) if verified else None
+        counts = by_category.setdefault(row["type"], Counter())
+        counts[{1: "gains", -1: "regressions", 0: "ties", None: "unverified"}[delta]] += 1
+        counts["changed_responses"] += int(bool(changed))
         changes.append(
             {
                 "id": row["id"],
                 "type": row["type"],
-                "rubric_pass_delta": int(other["rubric_pass"]) - int(row["rubric_pass"]),
-                "fact_coverage_delta": other["fact_coverage"] - row["fact_coverage"],
+                "response_changed": changed,
+                "rubric_pass_delta": delta,
+                "fact_coverage_delta": other["fact_coverage"] - row["fact_coverage"]
+                if row["type"] != "coding"
+                else None,
             }
         )
-    return {"base": summarize(left), "adapter": summarize(right), "paired_changes": changes}
+    return {
+        "base": summarize(left),
+        "adapter": summarize(right),
+        "paired_changes": changes,
+        "by_category": by_category,
+        "totals": sum(by_category.values(), Counter()),
+    }
 
 
 def parse_args() -> argparse.Namespace:
+    from .models import MODELS
+
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--model",
+        choices=MODELS,
+        help="Use the registered training prompt format (default: ChatML)",
+    )
+    parser.add_argument(
+        "--paired", action="store_true", help="Compare disabled and enabled LoRA on one loaded base"
+    )
+    parser.add_argument(
+        "--extended", action="store_true", help="Add v3 knowledge and isolated Rust coding tasks"
+    )
     parser.add_argument("--benchmark-only", action="store_true")
     parser.add_argument("--benchmark-file", type=Path, default=BENCHMARK_FILE)
     parser.add_argument("--rescore-file", type=Path)
@@ -517,6 +664,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--output-file", type=Path, default=Path("version_eval_results.json"))
     args = parser.parse_args()
+    if args.paired and (not args.model or not args.adapter_path or args.benchmark_only):
+        parser.error("--paired requires --model, --model-path and --adapter-path for inference")
     if args.batch_size < 1 or args.max_new_tokens < 1:
         parser.error("batch-size and max-new-tokens must be positive")
     if args.rescore_file and (args.model_path or args.benchmark_only):
@@ -524,6 +673,50 @@ def parse_args() -> argparse.Namespace:
     if args.adapter_path and not args.model_path:
         parser.error("--adapter-path requires --model-path")
     return args
+
+
+def benchmark_inputs(args: argparse.Namespace) -> tuple[list[dict[str, Any]], str, int]:
+    items = load_benchmark(args.benchmark_file)
+    digest = hashlib.sha256(args.benchmark_file.read_bytes())
+    if args.extended:
+        items.extend(load_benchmark(EXTENSION, 3))
+        if len({i["id"] for i in items}) != len(items):
+            raise ValueError("Duplicate extended benchmark ID")
+        digest.update(EXTENSION.read_bytes())
+        digest.update(IMAGE.encode())
+        digest.update(json.dumps(TESTS, sort_keys=True).encode())
+    return items, digest.hexdigest(), 3 if args.extended else RUBRIC_VERSION
+
+
+def finish_report(
+    payload: dict[str, Any],
+    args: argparse.Namespace,
+    items: list[dict[str, Any]],
+    benchmark_hash: str,
+    version: int,
+) -> None:
+    reports = (payload["base"], payload["adapter"]) if args.paired else (payload,)
+    for report in reports:
+        report.update(
+            rubric_version=version,
+            benchmark_ids=[item["id"] for item in items],
+            benchmark_sha256=benchmark_hash,
+            summary=summarize(report["results"]),
+        )
+        if args.extended:
+            report["coding_image"] = IMAGE
+    if args.paired:
+        payload["comparison"] = compare_reports(*reports)
+    write_report(args.output_file, payload)
+    print(
+        json.dumps(
+            {"probe": payload["probe"], "totals": payload["comparison"]["totals"]}
+            if args.paired
+            else payload["summary"],
+            indent=2,
+        )
+    )
+    print(f"Saved report: {args.output_file}")
 
 
 def main() -> None:
@@ -542,12 +735,12 @@ def main() -> None:
         write_report(args.output_file, comparison)
         print(json.dumps(comparison, indent=2))
         return
-    items = load_benchmark(args.benchmark_file)
+    items, benchmark_hash, version = benchmark_inputs(args)
     if args.audit_dataset_dir:
         if args.model_path or args.rescore_file or args.adapter_path:
             raise ValueError("--audit-dataset-dir cannot be combined with inference or rescoring")
         report = audit_dataset(args.audit_dataset_dir, items)
-        report["benchmark_sha256"] = hashlib.sha256(args.benchmark_file.read_bytes()).hexdigest()
+        report["benchmark_sha256"] = benchmark_hash
         write_report(args.output_file, report)
         print(json.dumps(report, indent=2))
         return
@@ -557,7 +750,12 @@ def main() -> None:
                 {
                     "questions": len(items),
                     "categories": dict(Counter(i["type"] for i in items)),
-                    "benchmark_version": RUBRIC_VERSION,
+                    "benchmark_version": version,
+                    "coding_references": {
+                        i["id"]: check_rust(i["id"], i["reference_answer"])
+                        for i in items
+                        if i["type"] == "coding"
+                    },
                     "reference_facts_validated": True,
                 },
                 indent=2,
@@ -587,13 +785,7 @@ def main() -> None:
             load_in_4bit=not args.no_4bit,
             batch_size=args.batch_size,
             max_new_tokens=args.max_new_tokens,
+            model_name=args.model,
+            paired=args.paired,
         )
-    payload.update(
-        rubric_version=RUBRIC_VERSION,
-        benchmark_ids=[item["id"] for item in items],
-        benchmark_sha256=hashlib.sha256(args.benchmark_file.read_bytes()).hexdigest(),
-        summary=summarize(payload["results"]),
-    )
-    write_report(args.output_file, payload)
-    print(json.dumps(payload["summary"], indent=2))
-    print(f"Saved report: {args.output_file}")
+    finish_report(payload, args, items, benchmark_hash, version)

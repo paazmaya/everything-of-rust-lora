@@ -1,36 +1,8 @@
-"""Tests for Amazon ALoDLM-8B training script."""
-
 import argparse
-import sys
-from unittest.mock import patch
 
-from lib.dataset import format_chatml_prompts
-from train_alodlm import (
-    ALODLM_TARGET_MODULES,
-    DEFAULT_MODEL_NAME,
-    DEFAULT_OUTPUT_DIR,
-    HARDWARE_PROFILES,
-    create_alodlm_config,
-    main,
-    train_alodlm,
-)
-
-
-def test_alodlm_constants_and_target_modules() -> None:
-    """Verify default model, output directory, and LoRA target projections."""
-    assert DEFAULT_MODEL_NAME == "amazon/ALoDLM-8B"
-    assert DEFAULT_OUTPUT_DIR == "models/alodlm_8b_rust_lora"
-    expected_targets = [
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "gate_proj",
-        "up_proj",
-        "down_proj",
-    ]
-    assert ALODLM_TARGET_MODULES == expected_targets
-    assert set(expected_targets).issubset(set(ALODLM_TARGET_MODULES))
+from lib.config import DEFAULT_TARGET_MODULES
+from lib.models import MODELS
+from lib.models.alodlm import HARDWARE_PROFILES
 
 
 def test_alodlm_hardware_profiles_present() -> None:
@@ -78,13 +50,13 @@ def test_create_alodlm_config_defaults() -> None:
         wandb_project=None,
         wandb_entity=None,
     )
-    cfg = create_alodlm_config(args)
-    assert cfg.model_path == DEFAULT_MODEL_NAME
+    cfg = MODELS["alodlm-8B"].configure(args)
+    assert cfg.model_path == "amazon/ALoDLM-8B"
     assert cfg.model_family == "ALoDLM"
     assert cfg.variant == "8B"
-    assert cfg.output_dir == DEFAULT_OUTPUT_DIR
-    assert cfg.target_modules == ALODLM_TARGET_MODULES
-    assert cfg.checkpoint_dir == f"{DEFAULT_OUTPUT_DIR}/checkpoints"
+    assert cfg.output_dir == "models/alodlm_8b_rust_lora"
+    assert cfg.target_modules == DEFAULT_TARGET_MODULES
+    assert cfg.checkpoint_dir == "models/alodlm_8b_rust_lora/checkpoints"
 
 
 def test_create_alodlm_config_with_hardware_profile() -> None:
@@ -111,7 +83,7 @@ def test_create_alodlm_config_with_hardware_profile() -> None:
         wandb_project=None,
         wandb_entity=None,
     )
-    cfg = create_alodlm_config(args)
+    cfg = MODELS["alodlm-8B"].configure(args)
     assert cfg.batch_size == 2
     assert cfg.gradient_accumulation_steps == 4
     assert cfg.max_seq_length == 4096
@@ -142,7 +114,7 @@ def test_create_alodlm_config_cli_overrides() -> None:
         wandb_project="alodlm-eval",
         wandb_entity="rust-team",
     )
-    cfg = create_alodlm_config(args)
+    cfg = MODELS["alodlm-8B"].configure(args)
     assert cfg.model_path == "custom/local-alodlm"
     assert cfg.output_dir == "models/custom_alodlm"
     assert cfg.data_file == "data/custom.jsonl"
@@ -162,55 +134,3 @@ def test_create_alodlm_config_cli_overrides() -> None:
     assert cfg.trust_remote_code is True
     assert cfg.wandb_project == "alodlm-eval"
     assert cfg.wandb_entity == "rust-team"
-
-
-def test_train_alodlm_invokes_pipeline() -> None:
-    """Verify train_alodlm configures model metadata and invokes execute_training_pipeline."""
-    args = argparse.Namespace(
-        model_path=None,
-        output_dir=None,
-        data_file=None,
-        hardware_profile="dev",
-        batch_size=None,
-        gradient_accumulation_steps=None,
-        max_seq_length=None,
-        num_epochs=3,
-        learning_rate=2e-4,
-        load_in_4bit=False,
-        checkpoint_dir=None,
-        save_steps=50,
-        save_total_limit=3,
-        save_strategy="steps",
-        resume=False,
-        resume_from_checkpoint=None,
-        offload_folder=None,
-        trust_remote_code=False,
-        wandb_project=None,
-        wandb_entity=None,
-    )
-    cfg = create_alodlm_config(args)
-
-    with patch("train_alodlm.execute_training_pipeline") as mock_pipeline:
-        train_alodlm(cfg)
-        mock_pipeline.assert_called_once()
-        call_kwargs = mock_pipeline.call_args[1]
-        assert call_kwargs["config"] is cfg
-        assert call_kwargs["prompt_formatter_fn"] == format_chatml_prompts
-        assert call_kwargs["allow_mps"] is True
-        assert call_kwargs["min_vram_gb"] >= 12.0
-        assert cfg.model_family == "ALoDLM"
-        assert cfg.variant == "8B"
-
-
-def test_main_cli_execution() -> None:
-    """Verify main() parses arguments and delegates execution to run_training_cli."""
-    test_args = ["train_alodlm.py", "--dry-run", "--hardware-profile", "dev"]
-    with patch.object(sys, "argv", test_args):
-        with patch("train_alodlm.run_training_cli") as mock_cli:
-            main()
-            mock_cli.assert_called_once()
-            call_kwargs = mock_cli.call_args[1]
-            assert call_kwargs["train_fn"] == train_alodlm
-            assert call_kwargs["allow_mps"] is True
-            assert call_kwargs["args"].dry_run is True
-            assert call_kwargs["args"].hardware_profile == "dev"

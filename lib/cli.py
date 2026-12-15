@@ -69,6 +69,7 @@ def build_arg_parser(
     parser.add_argument(
         "--hardware-profile",
         type=str,
+        choices=hardware_profiles or None,
         default=default_profile,
         help=profile_help,
     )

@@ -169,7 +169,7 @@ def test_check_dependencies() -> None:
         )
 
 
-def test_validate_data_file(tmp_path: Any) -> None:
+def test_validate_data_file(tmp_path: Any, monkeypatch: Any) -> None:
     """Verify validate_data_file checks file existence, emptyness, JSON validity, and schema fields."""
     logger = logging.getLogger("test_validation")
 
@@ -205,9 +205,11 @@ def test_validate_data_file(tmp_path: Any) -> None:
     assert validate_data_file(str(valid_file), logger=logger) is True
 
     # Valid file using default data_path parameter
-    assert DEFAULT_TRAIN_FILE == "data/datasets/train.jsonl"
-    with patch("lib.validation.DEFAULT_TRAIN_FILE", str(valid_file)):
-        assert validate_data_file(logger=logger) is True
+    monkeypatch.chdir(tmp_path)
+    default_file = tmp_path / DEFAULT_TRAIN_FILE
+    default_file.parent.mkdir(parents=True)
+    valid_file.rename(default_file)
+    assert validate_data_file(logger=logger) is True
 
 
 def test_run_preflight_checks_success(tmp_path: Any) -> None:

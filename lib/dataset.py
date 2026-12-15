@@ -68,6 +68,19 @@ def format_alpaca_prompts(examples: dict[str, list[str]]) -> dict[str, list[str]
     return {"text": texts}
 
 
+PromptFormatter = Callable[[dict[str, list[str]]], dict[str, list[str]]]
+
+
+def format_probe_prompt(question: str, formatter: PromptFormatter) -> str:
+    marker = "__RUST_LORA_BENCHMARK_ANSWER__"
+    text = formatter({"instruction": [question], "input": [""], "output": [marker]})["text"][0]
+    if text.count(marker) != 1:
+        raise ValueError(
+            "Training prompt formatter must preserve the assistant answer exactly once"
+        )
+    return text.split(marker, 1)[0]
+
+
 def load_and_prepare_dataset(
     data_file: str,
     prompt_formatter_fn: Callable[[dict[str, list[str]]], dict[str, list[str]]],

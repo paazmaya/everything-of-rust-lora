@@ -19,7 +19,7 @@ This document provides complete instructions for training a Rust expert LoRA ada
 Validate dependencies, CUDA/GPU memory, and dataset integrity before training:
 
 ```bash
-uv run python train_k2_horizon.py --dry-run
+uv run python train.py k2-horizon-3.7B --dry-run
 ```
 
 This verifies:
@@ -34,7 +34,7 @@ This verifies:
 Run with the default RTX 3090/4090 profile (bfloat16):
 
 ```bash
-uv run python train_k2_horizon.py
+uv run python train.py k2-horizon-3.7B
 ```
 
 Outputs the trained adapter to `models/k2_horizon_rust_lora`.
@@ -56,22 +56,22 @@ Select a profile matching your available GPU hardware using `--hardware-profile`
 
 ```bash
 # Consumer GPU (12GB VRAM):
-uv run python train_k2_horizon.py --hardware-profile rtx4070
+uv run python train.py k2-horizon-3.7B --hardware-profile rtx4070
 
 # Workstation GPU (24GB VRAM):
-uv run python train_k2_horizon.py --hardware-profile rtx3090_4090
+uv run python train.py k2-horizon-3.7B --hardware-profile rtx3090_4090
 
 # High-memory cloud GPU:
-uv run python train_k2_horizon.py --hardware-profile a100
+uv run python train.py k2-horizon-3.7B --hardware-profile a100
 
 # Resume interrupted training from the latest checkpoint:
-uv run python train_k2_horizon.py --resume
+uv run python train.py k2-horizon-3.7B --resume
 
 # Resume from a specific checkpoint:
-uv run python train_k2_horizon.py --resume-from-checkpoint models/k2_horizon_rust_lora/checkpoints/checkpoint-50
+uv run python train.py k2-horizon-3.7B --resume-from-checkpoint models/k2_horizon_rust_lora/checkpoints/checkpoint-50
 
 # Custom parameters:
-uv run python train_k2_horizon.py \
+uv run python train.py k2-horizon-3.7B \
   --batch-size 2 \
   --max-seq-length 4096 \
   --num-epochs 3 \
@@ -83,7 +83,7 @@ uv run python train_k2_horizon.py \
 If training is stopped or interrupted (e.g., via `Ctrl+C` or system sleep), simply add `--resume`:
 
 ```bash
-uv run python train_k2_horizon.py --resume
+uv run python train.py k2-horizon-3.7B --resume
 ```
 
 The script automatically detects the latest checkpoint directory (`checkpoint-<step>`) and resumes optimizer, scheduler, and model states from that exact point.
@@ -91,7 +91,7 @@ The script automatically detects the latest checkpoint directory (`checkpoint-<s
 To resume from a specific checkpoint:
 
 ```bash
-uv run python train_k2_horizon.py --resume-from-checkpoint models/k2_horizon_rust_lora/checkpoints/checkpoint-50
+uv run python train.py k2-horizon-3.7B --resume-from-checkpoint models/k2_horizon_rust_lora/checkpoints/checkpoint-50
 ```
 
 ## 3. Serving the Model for Coding Agents

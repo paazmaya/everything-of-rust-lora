@@ -162,6 +162,13 @@ To ensure that the fine-tuned LoRA adapter truly internalizes version milestones
 5. **Stratified Boost (10-15%)**: Oversamples version-critical records to comprise 10–15% of `data/datasets/train.jsonl`.
 6. **Benchmark Validation**: Evaluated via `scripts/eval_version_knowledge.py` against the tracked, source-backed `data/datasets/version_eval_benchmark.jsonl`. Version 2 separates strict rubric passes from partial fact coverage; substring keyword recall in historical reports is not accuracy. Changed questions require fresh inference rather than rescoring answers to a different question.
 
+Use [paired evaluation](README.md#paired-evaluation-on-windows) with `--extended` for
+the v3 additions. Reverse-lookup and MSRV examples now come from explicit stabilized
+API lists rather than generic change bullets. Reverse prompts omit the answer version.
+The generator keeps equivalent prompts and outputs in the same split before boosting.
+Inspect `splits.*.sample_counts` in the split manifest for repetitions and prompts
+with multiple answers; these warrant review, not automatic rejection.
+
 ### Reproducible holdouts and evaluation boundaries
 
 `08_create_dataset.py --seed 3407` groups source documents by source, library,

@@ -21,7 +21,7 @@ This document provides complete instructions for training a Rust expert LoRA ada
 Validate dependencies, GPU memory, and dataset integrity before initiating training:
 
 ```bash
-uv run python train_granite.py --dry-run
+uv run python train.py granite4.2-8B --dry-run
 ```
 
 This checks:
@@ -36,7 +36,7 @@ This checks:
 Run with the default Granite 4.2 8B model and RTX 3090/4090 profile:
 
 ```bash
-uv run python train_granite.py
+uv run python train.py granite4.2-8B
 ```
 
 Outputs the trained adapter to `models/granite_4.2_8b_rust_lora`.
@@ -57,19 +57,19 @@ Select a profile matching your available GPU hardware using `--hardware-profile`
 
 ```bash
 # Train on 12GB GPU (RTX 4070)
-uv run python train_granite.py --hardware-profile rtx4070
+uv run python train.py granite4.2-8B --hardware-profile rtx4070
 
 # Train with 3B variant on RTX 4070
-uv run python train_granite.py --model-path ibm-granite/granite-4.2-3b --hardware-profile rtx4070
+uv run python train.py granite4.2-3B --hardware-profile rtx4070
 
 # Train on workstation with RTX 6000 Ada
-uv run python train_granite.py --hardware-profile rtx6000
+uv run python train.py granite4.2-8B --hardware-profile rtx6000
 
 # Resume interrupted training from the latest checkpoint:
-uv run python train_granite.py --resume
+uv run python train.py granite4.2-8B --resume
 
 # Resume from a specific checkpoint:
-uv run python train_granite.py --resume-from-checkpoint models/granite_4.2_8b_rust_lora/checkpoints/checkpoint-50
+uv run python train.py granite4.2-8B --resume-from-checkpoint models/granite_4.2_8b_rust_lora/checkpoints/checkpoint-50
 ```
 
 ### Resuming an Interrupted Run
@@ -77,7 +77,7 @@ uv run python train_granite.py --resume-from-checkpoint models/granite_4.2_8b_ru
 If training is stopped or interrupted (e.g., via `Ctrl+C` or system sleep), simply add `--resume`:
 
 ```bash
-uv run python train_granite.py --resume
+uv run python train.py granite4.2-8B --resume
 ```
 
 The script automatically detects the latest checkpoint directory (`checkpoint-<step>`) and resumes optimizer, scheduler, and model states from that exact point.
@@ -85,7 +85,7 @@ The script automatically detects the latest checkpoint directory (`checkpoint-<s
 To resume from a specific checkpoint:
 
 ```bash
-uv run python train_granite.py --resume-from-checkpoint models/granite_4.2_8b_rust_lora/checkpoints/checkpoint-50
+uv run python train.py granite4.2-8B --resume-from-checkpoint models/granite_4.2_8b_rust_lora/checkpoints/checkpoint-50
 ```
 
 ## 3. Variant Auto-Detection
@@ -94,18 +94,18 @@ The training script automatically detects whether an 8B or 3B model is specified
 
 ```bash
 # 8B model -> saves to models/granite_4.2_8b_rust_lora
-uv run python train_granite.py --model-path ibm-granite/granite-4.2-8b
+uv run python train.py granite4.2-8B --model-path ibm-granite/granite-4.2-8b
 
 # 3B model -> saves to models/granite_4.2_3b_rust_lora
-uv run python train_granite.py --model-path ibm-granite/granite-4.2-3b
+uv run python train.py granite4.2-3B
 
 # Local path detection
-uv run python train_granite.py --model-path /models/granite-4.2-3b
+uv run python train.py granite4.2-3B --model-path /models/granite-4.2-3b
 ```
 
 ## 4. Hyperparameters & Configuration
 
-All configurations are defined inline directly in `train_granite.py`, eliminating external YAML dependencies:
+Hardware profiles are defined in [granite.py](lib/models/granite.py):
 
 - **Model ID:** `ibm-granite/granite-4.2-8b`
 - **Epochs:** `1`

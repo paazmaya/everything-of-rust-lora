@@ -223,5 +223,8 @@ data/*
 !data/datasets/
 data/datasets/*
 !data/datasets/version_eval_benchmark.jsonl
+!data/datasets/rust_extension_v3.jsonl
 unsloth_compiled_cache/
 models/
+!lib/models/
+!lib/models/*.py

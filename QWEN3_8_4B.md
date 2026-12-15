@@ -37,7 +37,7 @@ Because the model, gradients, optimizer states, and activations fit 100% inside 
 
 Because `empero-ai/Qwen3.8-4B-Distill` utilizes the Qwen 3.8 hybrid attention design, standard 7-target LoRA scripts (which only target `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`) completely miss 75% of the attention layers (24 out of 32 layers).
 
-[train_qwen3_8_4b.py](train_qwen3_8_4b.py) targets all 12 linear and attention projections:
+[train.py qwen3.8-4B](train.py) targets all 12 linear and attention projections:
 
 1. **Full-Attention Projections (8 layers):** `q_proj`, `k_proj`, `v_proj`, `o_proj`
 2. **Linear-Attention Projections (24 layers):** `in_proj_a`, `in_proj_b`, `in_proj_qkv`, `in_proj_z`, `out_proj`
@@ -55,7 +55,7 @@ hf download empero-ai/Qwen3.8-4B-Distill \
 Validate your local environment, Metal Performance Shaders (MPS) or CUDA availability, dependencies, and dataset integrity before initiating training:
 
 ```bash
-uv run python train_qwen3_8_4b.py --dry-run
+uv run python train.py qwen3.8-4B --dry-run
 ```
 
 This verifies:
@@ -70,7 +70,7 @@ This verifies:
 Run with the default profile (`mac_native` on Apple Silicon, `rtx4070` on CUDA):
 
 ```bash
-uv run python train_qwen3_8_4b.py
+uv run python train.py qwen3.8-4B
 ```
 
 This executes training with:
@@ -87,7 +87,7 @@ This executes training with:
 If training is stopped or interrupted (e.g., via `Ctrl+C` or system sleep), resume seamlessly with `--resume`:
 
 ```bash
-uv run python train_qwen3_8_4b.py --resume
+uv run python train.py qwen3.8-4B --resume
 ```
 
 The script automatically locates the latest valid checkpoint directory (`checkpoint-<step>`) and resumes optimizer, scheduler, and RNG states.
@@ -95,7 +95,7 @@ The script automatically locates the latest valid checkpoint directory (`checkpo
 To resume from a specific checkpoint:
 
 ```bash
-uv run python train_qwen3_8_4b.py --resume-from-checkpoint models/qwen3_8_4b_rust_lora/checkpoints/checkpoint-50
+uv run python train.py qwen3.8-4B --resume-from-checkpoint models/qwen3_8_4b_rust_lora/checkpoints/checkpoint-50
 ```
 
 ## 2. Hardware Profiles
@@ -115,24 +115,24 @@ Select a profile tailored to your available hardware using `--hardware-profile`:
 
 ```bash
 # Default Apple Silicon Mac profile
-uv run python train_qwen3_8_4b.py
+uv run python train.py qwen3.8-4B
 
 # Faster iteration profile on Mac
-uv run python train_qwen3_8_4b.py --hardware-profile mac_fast
+uv run python train.py qwen3.8-4B --hardware-profile mac_fast
 
 # CUDA workstation profile (RTX 4090)
-uv run python train_qwen3_8_4b.py --hardware-profile rtx3090_4090
+uv run python train.py qwen3.8-4B --hardware-profile rtx3090_4090
 
 # Quick development verification
-uv run python train_qwen3_8_4b.py --hardware-profile dev
+uv run python train.py qwen3.8-4B --hardware-profile dev
 
 # Train with a locally cloned model repository
-uv run python train_qwen3_8_4b.py --model-path ./models/empero-ai__Qwen3.8-4B-Distill
+uv run python train.py qwen3.8-4B --model-path ./models/empero-ai__Qwen3.8-4B-Distill
 ```
 
 ## 3. Hyperparameters & Configuration
 
-Configurations are managed in [train_qwen3_8_4b.py](train_qwen3_8_4b.py):
+Hardware profiles are managed in [qwen.py](lib/models/qwen.py):
 
 - **Model ID:** `empero-ai/Qwen3.8-4B-Distill`
 - **Output Directory:** `models/qwen3_8_4b_rust_lora`
@@ -198,7 +198,7 @@ llama-quantize \
 Run the dry-run command:
 
 ```bash
-uv run python train_qwen3_8_4b.py --dry-run
+uv run python train.py qwen3.8-4B --dry-run
 ```
 
 Output should display:

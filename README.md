@@ -13,7 +13,7 @@ This project contains the complete pipeline to train a specialized LoRA adapter 
 2. **Transformation** (Script 06): Cleans, chunks, and deduplicates the data.
 3. **Vector/Graph Storage** (Script 07): Stores data in ChromaDB for easy 6-month incremental updates.
 4. **Dataset Creation** (Script 08): Converts chunks into Alpaca instruction-response format.
-5. **Training** ([train_k2_horizon.py](train_k2_horizon.py), [train_granite.py](train_granite.py), [train_qwen.py](train_qwen.py), [train_qwen3_8.py](train_qwen3_8.py), [train_qwen3_8_4b.py](train_qwen3_8_4b.py), [train_nemotron3_nano.py](train_nemotron3_nano.py), [train_alodlm.py](train_alodlm.py)): Trains LoRA using Unsloth or Transformers/PEFT.
+5. **Training** ([train.py](train.py)): Trains LoRA using Unsloth or Transformers/PEFT.
 6. **Agent Serving** (`serve_coding_agent.py`): Serves base model + LoRA over an OpenAI-compatible API for coding agents.
 7. **Export** (Script 09): Packages the trained LoRA adapter with metadata and a `Modelfile`.
 8. **Merge + GGUF** (Script 10): Merges the adapter with the base model and exports a runnable GGUF bundle for Ollama.
@@ -162,7 +162,7 @@ Generate a token at: https://github.com/settings/tokens (requires `repo` and `re
    # Evaluate both models using identical settings:
    uv run python scripts/eval_version_knowledge.py --model-path Qwen/Qwen3.5-4B --output-file eval_base.json
    uv run python scripts/eval_version_knowledge.py --model-path Qwen/Qwen3.5-4B --adapter-path models/qwen3_5_4b_rust_lora --output-file eval_adapter.json
-   uv run python scripts/eval_version_knowledge.py --compare-files eval_base.json eval_adapter.json --output-file eval_comparison.json
+   uv run python scripts/eval_version_knowledge.py --compare-files eval_base.json eval_adapter.json --output-file eval_qwen_comparison.json
 
    # Rescore saved answers without loading weights:
    uv run python scripts/eval_version_knowledge.py --rescore-file eval_checkpoint7500.json --output-file eval_checkpoint7500_rescored.json
@@ -186,10 +186,48 @@ Generate a token at: https://github.com/settings/tokens (requires `repo` and `re
    rescore denominators. The 22-question suite measures **in-domain version,
    edition, and MSRV knowledge**, not general Rust coding ability or unseen-source
    generalization. Exact overlap checks do not rule out paraphrases.
-   Evaluation uses the same explicit ChatML/system prompt as training, including
-   ALoDLM's no-chat-template case. Reports record generation settings, stop reasons,
+   Pass `--model` with the registered training name to select the matching format
+   (required for paired runs). Without it, standalone evaluation uses ChatML.
+   Reports record generation settings, stop reasons,
    benchmark hashes, and package versions; mismatched paired runs are rejected.
    Output reports are never overwritten: choose a new output path for each run.
+
+### Paired evaluation on Windows
+
+Use the exact unmerged base used for training. The example uses the ALoDLM paths
+from the historical reports. Change the adapter path to select a specific checkpoint.
+Run from the repository root in PowerShell. For coding checks, start Docker Desktop
+in Linux container mode and pre-pull the official image:
+
+```powershell
+docker pull rust:1.85.1-bookworm
+uv run python scripts/eval_version_knowledge.py --extended --benchmark-only
+uv run python scripts/eval_version_knowledge.py --extended --paired --model alodlm-8B --model-path 'H:\amazon__ALoDLM-8B' --adapter-path '.\models\alodlm_8b_rust_lora' --output-file eval_alodlm_pair_v3.json
+```
+
+`--extended` adds four knowledge questions and three Rust coding tasks to the
+original 22. Confirm that the three coding references pass. Generated code runs
+only in disposable, resource-limited containers with no network or host mounts.
+Unavailable checks are **unverified**, excluded from the pass denominator. Coding
+results do not contribute to fact coverage. Keep the original suite for v2 rescoring.
+
+The paired JSON includes both reports and per-question changes. PEFT is disabled
+then re-enabled on one loaded model. Compare the recorded adapter base against
+your weights. The first prompt's last-token logits are checked against repeated
+base inference. An inconclusive probe is not evidence of an inactive adapter.
+Check gains, regressions, truncations and individual responses, not just pass counts.
+The saved ALoDLM runs changed all 22 answers despite both passing 1/22.
+
+If the original training splits are available, also run:
+
+```powershell
+uv run python scripts/eval_version_knowledge.py --extended --audit-dataset-dir data/datasets --output-file eval_alodlm_data_v3.json
+```
+
+Keep these reports with the checkpoint and dataset manifest. A regenerated corpus
+cannot establish what the original checkpoint saw. To test a data change, train a
+fresh adapter from the same base with matched settings and step budget, then repeat
+the paired comparison with a new filename.
 
 ## Versioning & Migration Architecture
 
@@ -217,26 +255,26 @@ uv run ruff check . --fix
 Uses the base HuggingFace model (`ibm-granite/granite-4.2-8b`) or a local model directory. The export script will later merge LoRA and create GGUF.
 
 1. Upload your project folder to Unsloth Studio (or upload `data/datasets/train.jsonl` directly).
-2. Open `train_granite.py` in the studio.
+2. Open `train.py` with `granite4.2-8B` as the first argument in the studio.
 3. Ensure the dataset path matches the uploaded location.
 4. Run the script:
 
    **Option 1: Use HuggingFace model (downloads if not cached)**
 
    ```bash
-   uv run python train_granite.py
+   uv run python train.py granite4.2-8B
    ```
 
    **Option 2: Use local model directory**
 
    ```bash
-   uv run python train_granite.py --model-path /path/to/granite-4.2-8b
+   uv run python train.py granite4.2-8B --model-path /path/to/granite-4.2-8b
    ```
 
    **Advanced: override training sizing**
 
    ```bash
-   uv run python train_granite.py --max-seq-length 4096 --batch-size 1 --gradient-accumulation-steps 8
+   uv run python train.py granite4.2-8B --max-seq-length 4096 --batch-size 1 --gradient-accumulation-steps 8
    ```
 
 5. Training parameters:
@@ -248,7 +286,7 @@ Uses the base HuggingFace model (`ibm-granite/granite-4.2-8b`) or a local model 
 
 ### Automatic checkpoint probes
 
-All training scripts default to **one epoch** and run four fixed development
+All training recipes default to **one epoch** and run four fixed development
 benchmark prompts before training and after every checkpoint save. The probes
 cover release features, version lookup, edition changes, and MSRV compatibility.
 They use the live model (no second copy or checkpoint reload), the trainer's own
@@ -265,10 +303,10 @@ are restored after probing, including when generation fails.
 
 ```bash
 # Default: one epoch, probes enabled
-uv run python train_alodlm.py
+uv run python train.py alodlm-8B
 
 # Explicitly override either default
-uv run python train_alodlm.py --num-epochs 2 --no-checkpoint-benchmark
+uv run python train.py alodlm-8B --num-epochs 2 --no-checkpoint-benchmark
 ```
 
 One epoch is a starting point, not a guarantee that a LoRA has learned enough.
@@ -288,7 +326,7 @@ explicitly rather than silently dropping monitoring.
 
 ### Option B: Training Qwen 3.5 4B Instruct
 
-1. Open `train_qwen.py`.
+1. Open `train.py` with `qwen3.5-4B` as the first argument.
 2. Run the script.
    - **VRAM Requirement:** ~12-16GB.
    - **Note:** This script uses the ChatML prompt format native to Qwen.
@@ -306,41 +344,41 @@ The Nemotron 3 Nano training script provides production-grade features including
 2. **Validate configuration before training (recommended):**
 
    ```bash
-   uv run python train_nemotron3_nano.py --dry-run
+   uv run python train.py nemotron3-nano-4B --dry-run
    ```
 
 3. **Run training with default settings (RTX 4070 profile):**
 
    ```bash
-   uv run python train_nemotron3_nano.py
+   uv run python train.py nemotron3-nano-4B
    ```
 
 4. **Alternative: Use different hardware profile:**
 
    ```bash
    # RTX 6000 (24GB VRAM)
-   uv run python train_nemotron3_nano.py --hardware-profile rtx6000
+   uv run python train.py nemotron3-nano-4B --hardware-profile rtx6000
 
    # A100 (40GB VRAM)
-   uv run python train_nemotron3_nano.py --hardware-profile a100
+   uv run python train.py nemotron3-nano-4B --hardware-profile a100
 
    # Development (minimal resources, fast iteration)
-   uv run python train_nemotron3_nano.py --hardware-profile dev
+   uv run python train.py nemotron3-nano-4B --hardware-profile dev
    ```
 
 5. **Resume from checkpoint:**
 
    ```bash
    # Automatically resume from latest checkpoint:
-   uv run python train_nemotron3_nano.py --resume
+   uv run python train.py nemotron3-nano-4B --resume
 
    # Or resume from a specific checkpoint:
-   uv run python train_nemotron3_nano.py --resume-from-checkpoint models/nemotron3_nano_rust_lora/checkpoints/checkpoint-50
+   uv run python train.py nemotron3-nano-4B --resume-from-checkpoint models/nemotron3_nano_rust_lora/checkpoints/checkpoint-50
    ```
 
 6. **Enable experiment tracking (optional W&B):**
    ```bash
-   uv run python train_nemotron3_nano.py --wandb-project my-project --wandb-entity my-team
+   uv run python train.py nemotron3-nano-4B --wandb-project my-project --wandb-entity my-team
    ```
 
 **Features:**
@@ -365,7 +403,7 @@ The Nemotron 3 Nano training script provides production-grade features including
 **Advanced: Custom hyperparameters:**
 
 ```bash
-uv run python train_nemotron3_nano.py \
+uv run python train.py nemotron3-nano-4B \
   --batch-size 2 \
   --max-seq-length 2048 \
   --num-epochs 5 \
@@ -380,19 +418,19 @@ IFM K2-Horizon-3.7B is a 3.7B dense model purpose-built for agentic execution, r
 1. **Validate setup before training:**
 
    ```bash
-   uv run python train_k2_horizon.py --dry-run
+   uv run python train.py k2-horizon-3.7B --dry-run
    ```
 
 2. **Run training with default RTX 3090/4090 profile (bfloat16):**
 
    ```bash
-   uv run python train_k2_horizon.py
+   uv run python train.py k2-horizon-3.7B
    ```
 
 3. **Or run with 12GB GPU profile (RTX 4070 4-bit QLoRA):**
 
    ```bash
-   uv run python train_k2_horizon.py --hardware-profile rtx4070
+   uv run python train.py k2-horizon-3.7B --hardware-profile rtx4070
    ```
 
 4. **Serve base model + LoRA for AI coding agents:**
@@ -402,9 +440,23 @@ IFM K2-Horizon-3.7B is a 3.7B dense model purpose-built for agentic execution, r
 
 ### Training Configuration Details
 
-All model recipes share a common core engine in [lib/](lib/) with standardized preflight checks, dual-backend model loading (Unsloth with automatic Hugging Face PEFT fallback), and inline hardware profiles:
+Use `uv run python train.py --help` to list model names. The first argument selects
+the recipe; `--model-path` overrides the weight location. The old launchers have
+been removed. Existing output and checkpoint paths still work with `--resume`.
 
-- [train_k2_horizon.py](train_k2_horizon.py) (IFM K2-Horizon 3.7B) — See [K2_HORIZON.md](K2_HORIZON.md):
+```bash
+uv run python train.py qwen3.8-4B --help
+uv run python train.py qwen3.8-4B --dry-run
+uv run python train.py qwen3.8-4B --resume
+```
+
+`qwen3.8-4B` selects [the Distill variant](QWEN3_8_4B.md). Register new sizes in
+[the registry](lib/models/__init__.py) using the upstream version when published,
+and reuse the architecture's [profiles](lib/models/). Explicit options override
+the hardware profile, which overrides recipe defaults. All recipes share the
+[training engine](lib/engine.py) and preflight checks.
+
+- [train.py k2-horizon-3.7B](train.py) (IFM K2-Horizon 3.7B) — See [K2_HORIZON.md](K2_HORIZON.md):
   - **Rank (r):** 16
   - **Alpha:** 16
   - **Target Modules:** `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`
@@ -416,7 +468,7 @@ All model recipes share a common core engine in [lib/](lib/) with standardized p
   - **Prompt Format:** Native K2-Horizon delimiters (`<|ifm|im_start|>`, `<|ifm|im_end|>`, `<ifm|think>`)
   - **Key Features:** Tailored for coding agents and tool-calling, dual-engine (Unsloth + Transformers/PEFT), dry-run mode, manifest tracking
 
-- [train_granite.py](train_granite.py) (Granite 4.2 8B / 3B) — See [GRANITE.md](GRANITE.md):
+- [train.py granite4.2-8B](train.py) (Granite 4.2 8B / 3B) — See [GRANITE.md](GRANITE.md):
   - **Rank (r):** 64
   - **Alpha:** 128
   - **Target Modules:** `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`
@@ -428,7 +480,7 @@ All model recipes share a common core engine in [lib/](lib/) with standardized p
   - **Prompt Format:** Alpaca instruction template
   - **Key Features:** Automatic 8B/3B variant detection, GGUF export via [scripts/10_export_ollama.py](scripts/10_export_ollama.py)
 
-- [train_qwen.py](train_qwen.py) (Qwen 3.5 4B) — See [QWEN.md](QWEN.md):
+- [train.py qwen3.5-4B](train.py) (Qwen 3.5 4B) — See [QWEN.md](QWEN.md):
   - **Rank (r):** 16
   - **Alpha:** 16
   - **Target Modules:** `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`
@@ -440,7 +492,7 @@ All model recipes share a common core engine in [lib/](lib/) with standardized p
   - **Prompt Format:** ChatML instruction template
   - **Key Features:** Full 16-bit precision training, hardware profiles, preflight checks
 
-- [train_qwen3_8.py](train_qwen3_8.py) (Qwen 3.8 27B) — See [QWEN3_8.md](QWEN3_8.md):
+- [train.py qwen3.8-27B](train.py) (Qwen 3.8 27B) — See [QWEN3_8.md](QWEN3_8.md):
   - **Rank (r):** 16
   - **Alpha:** 16
   - **Target Modules:** All 12 hybrid attention & MLP projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `in_proj_a`, `in_proj_b`, `in_proj_qkv`, `in_proj_z`, `out_proj`, `gate_proj`, `up_proj`, `down_proj`)
@@ -452,7 +504,7 @@ All model recipes share a common core engine in [lib/](lib/) with standardized p
   - **Prompt Format:** Native ChatML template with reasoning `<think>` block support
   - **Key Features:** 27B architecture compatibility, macOS Apple Silicon support, resumable training via `--resume`, automatic step checkpointing
 
-- [train_nemotron3_nano.py](train_nemotron3_nano.py) (Nemotron 3 Nano 4B) — See [NEMOTRON.md](NEMOTRON.md):
+- [train.py nemotron3-nano-4B](train.py) (Nemotron 3 Nano 4B) — See [NEMOTRON.md](NEMOTRON.md):
   - **Rank (r):** 16
   - **Alpha:** 16
   - **Target Modules:** `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`
@@ -464,7 +516,7 @@ All model recipes share a common core engine in [lib/](lib/) with standardized p
   - **Prompt Format:** ChatML-compatible with Rust expert persona
   - **Key Features:** Inline hardware profiles, checkpointing, validation pipeline, W&B integration, dry-run mode
 
-- [train_alodlm.py](train_alodlm.py) (Amazon ALoDLM-8B) — See [ALODLM.md](ALODLM.md):
+- [train.py alodlm-8B](train.py) (Amazon ALoDLM-8B) — See [ALODLM.md](ALODLM.md):
   - **Rank (r):** 16
   - **Alpha:** 16
   - **Target Modules:** `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`
@@ -621,7 +673,7 @@ Because we stored the raw data in ChromaDB (a local vector database), you do not
 4. **Re-generate Dataset & Re-train:**
    ```bash
    uv run python scripts/08_create_dataset.py
-   # Re-run train_granite.py in Unsloth Studio
+   # Re-run train.py granite4.2-8B in Unsloth Studio
    ```
 
 ## References: IBM Granite 4.2 8B

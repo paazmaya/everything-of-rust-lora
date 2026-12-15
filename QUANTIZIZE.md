@@ -371,7 +371,7 @@ Below are detailed, model-specific optimization recipes for all five project arc
 
 ### Model 1: IBM Granite 4.2 8B
 
-- **Trainer:** [train_granite.py](train_granite.py)
+- **Trainer:** [train.py granite4.2-8B](train.py)
 - **Documentation:** [GRANITE.md](GRANITE.md)
 - **Base Model:** `ibm-granite/granite-4.2-8b`
 - **Native Context:** 131,072 tokens
@@ -413,7 +413,7 @@ llama-cli \
 
 ### Model 2: IFM K2-Horizon 3.7B
 
-- **Trainer:** [train_k2_horizon.py](train_k2_horizon.py)
+- **Trainer:** [train.py k2-horizon-3.7B](train.py)
 - **Documentation:** [K2_HORIZON.md](K2_HORIZON.md)
 - **Base Model:** `IFM/K2-Horizon-3.7B`
 - **Native Context:** 524,288 tokens (native 512K)
@@ -453,7 +453,7 @@ llama-cli \
 
 ### Model 3: NVIDIA Nemotron 3 Nano 4B
 
-- **Trainer:** [train_nemotron3_nano.py](train_nemotron3_nano.py)
+- **Trainer:** [train.py nemotron3-nano-4B](train.py)
 - **Documentation:** [NEMOTRON.md](NEMOTRON.md)
 - **Base Model:** `NVIDIA/Nemotron-3-Nano-4B`
 - **Native Context:** Up to 1,000,000 tokens
@@ -489,7 +489,7 @@ llama-cli \
 
 ### Model 4: Qwen 3.5 4B
 
-- **Trainer:** [train_qwen.py](train_qwen.py)
+- **Trainer:** [train.py qwen3.5-4B](train.py)
 - **Documentation:** [QWEN.md](QWEN.md)
 - **Base Model:** `Qwen/Qwen3.5-4B`
 - **Native Context:** 262,144 tokens
@@ -529,7 +529,7 @@ llama-server \
 
 ### Model 5: Qwen 3.8 27B (Standard Pipeline)
 
-- **Trainer:** [train_qwen3_8.py](train_qwen3_8.py)
+- **Trainer:** [train.py qwen3.8-27B](train.py)
 - **Documentation:** [QWEN3_8.md](QWEN3_8.md)
 - **Base Model:** `Qwen/Qwen3.8-27B`
 - **Native Context:** 262,144 tokens (extendable to 1M via YaRN)
@@ -582,7 +582,7 @@ llama-server \
 
 ### Model 6: Amazon ALoDLM-8B (Standard Causal Backbone Pipeline)
 
-- **Trainer:** [train_alodlm.py](train_alodlm.py)
+- **Trainer:** [train.py alodlm-8B](train.py)
 - **Documentation:** [ALODLM.md](ALODLM.md)
 - **Base Model:** `amazon/ALoDLM-8B`
 - **Native Context:** 40,960 tokens

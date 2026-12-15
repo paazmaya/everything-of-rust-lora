@@ -20,7 +20,7 @@ This document provides complete instructions for training a Rust expert LoRA ada
 Validate dependencies, GPU memory, and dataset integrity before initiating training:
 
 ```bash
-uv run python train_qwen.py --dry-run
+uv run python train.py qwen3.5-4B --dry-run
 ```
 
 This checks:
@@ -35,7 +35,7 @@ This checks:
 Run with default settings (RTX 4070 profile in 16-bit bf16):
 
 ```bash
-uv run python train_qwen.py
+uv run python train.py qwen3.5-4B
 ```
 
 Outputs the trained adapter to `models/qwen3_5_4b_rust_lora`.
@@ -56,22 +56,22 @@ Select a profile matching your available GPU hardware using `--hardware-profile`
 
 ```bash
 # Default RTX 4070 profile
-uv run python train_qwen.py
+uv run python train.py qwen3.5-4B
 
 # Workstation RTX 6000 Ada profile (longer sequence length)
-uv run python train_qwen.py --hardware-profile rtx6000
+uv run python train.py qwen3.5-4B --hardware-profile rtx6000
 
 # High-throughput data center training on A100
-uv run python train_qwen.py --hardware-profile a100
+uv run python train.py qwen3.5-4B --hardware-profile a100
 
 # Development quick test
-uv run python train_qwen.py --hardware-profile dev
+uv run python train.py qwen3.5-4B --hardware-profile dev
 
 # Resume interrupted training from the latest checkpoint:
-uv run python train_qwen.py --resume
+uv run python train.py qwen3.5-4B --resume
 
 # Resume from a specific checkpoint:
-uv run python train_qwen.py --resume-from-checkpoint models/qwen3_5_4b_rust_lora/checkpoints/checkpoint-50
+uv run python train.py qwen3.5-4B --resume-from-checkpoint models/qwen3_5_4b_rust_lora/checkpoints/checkpoint-50
 ```
 
 ### Resuming an Interrupted Run
@@ -79,7 +79,7 @@ uv run python train_qwen.py --resume-from-checkpoint models/qwen3_5_4b_rust_lora
 If training is stopped or interrupted (e.g., via `Ctrl+C` or system sleep), simply add `--resume`:
 
 ```bash
-uv run python train_qwen.py --resume
+uv run python train.py qwen3.5-4B --resume
 ```
 
 The script automatically detects the latest checkpoint directory (`checkpoint-<step>`) and resumes optimizer, scheduler, and model states from that exact point.
@@ -87,12 +87,12 @@ The script automatically detects the latest checkpoint directory (`checkpoint-<s
 To resume from a specific checkpoint:
 
 ```bash
-uv run python train_qwen.py --resume-from-checkpoint models/qwen3_5_4b_rust_lora/checkpoints/checkpoint-50
+uv run python train.py qwen3.5-4B --resume-from-checkpoint models/qwen3_5_4b_rust_lora/checkpoints/checkpoint-50
 ```
 
 ## 3. Hyperparameters & Configuration
 
-Configurations are defined inline directly in `train_qwen.py`:
+Hardware profiles are defined in [qwen.py](lib/models/qwen.py):
 
 - **Model ID:** `Qwen/Qwen3.5-4B`
 - **Precision:** `bfloat16` (or `float16` if bf16 unsupported)

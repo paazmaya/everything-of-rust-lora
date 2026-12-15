@@ -9,6 +9,46 @@ import pytest
 generator = importlib.import_module("scripts.08_create_dataset")
 
 
+def test_release_evidence_and_msrv():
+    chunk = {
+        "source_type": "official_releases",
+        "version": "1.70.0",
+        "metadata": {"section": "Stabilized APIs"},
+        "content": "- [`OnceLock`](https://doc.rust-lang.org/std/sync/struct.OnceLock.html)",
+    }
+    reverse, before, at = generator.extract_micro_qa_pairs(chunk)
+    assert "1.70" not in reverse["instruction"] and not reverse["input"]
+    assert "1.70.0" in reverse["output"]
+    assert "1.69" in before["instruction"] and before["output"].startswith("No.")
+    assert "1.70" in at["instruction"] and at["output"].startswith("Yes.")
+    for change in (
+        {"metadata": {"section": "Libraries"}},
+        {"source_type": "blog"},
+        {"version": "current"},
+        {"content": chunk["content"] + " is now const"},
+    ):
+        assert not generator.extract_micro_qa_pairs({**chunk, **change})
+
+
+def test_coding_sample_and_prompt_conflicts():
+    chunk = {
+        "source_type": "official_docs",
+        "content": 'Print a greeting:\n```rust\nfn main() { println!("hi"); }\n```',
+    }
+    row = generator.coding_example(chunk)
+    assert "println!" in row["output"] and "println!" not in row["instruction"]
+    assert not generator.coding_example({**chunk, "source_type": "blog"})
+    a = sample("a", "first")
+    b = {**a, "_group": "b", "output": "second"}
+    assert len(generator.connected_groups([a, b])) == 1
+    assert generator.sample_counts([a, a, b])["general"] == {
+        "unique": 2,
+        "repeated": 1,
+        "duplicate_prompts": 2,
+        "additional_answers_for_same_prompt": 1,
+    }
+
+
 def sample(group, output, category="general", **extra):
     return {
         "instruction": f"Explain {group}",

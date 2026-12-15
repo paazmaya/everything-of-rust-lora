@@ -29,6 +29,7 @@ from lib.config import (
     DEFAULT_DATASETS_DIR,
     DEFAULT_PROCESSED_DIR,
 )
+from lib.rust_samples import coding_example, extract_micro_qa_pairs
 
 BASE_DIR = Path(__file__).parent.parent
 PROCESSED_DIR = BASE_DIR / DEFAULT_PROCESSED_DIR
@@ -293,47 +294,6 @@ def _format_rust_hardening(title: str, cutoff_date: str) -> tuple[str, str]:
     return instruction, input_text
 
 
-def extract_micro_qa_pairs(chunk: dict[str, Any]) -> list[dict[str, str]]:
-    """Extract targeted micro Q&A pairs from stabilized API lists and bullet items."""
-    content = str(chunk.get("content", ""))
-    meta = chunk.get("metadata", {})
-    if not isinstance(meta, dict):
-        meta = {}
-    version = str(chunk.get("version") or meta.get("version") or "")
-    if not version or version == "current":
-        return []
-
-    section = str(meta.get("section", ""))
-    if section not in ["Stabilized APIs", "Libraries", "Language"]:
-        return []
-
-    micro_pairs: list[dict[str, str]] = []
-    # Find bullet lines that reference a specific item/type/method e.g. - [`Type::method`] or - [Feature name](url)
-    lines = content.split("\n")
-    for line in lines:
-        line_clean = line.strip()
-        if not line_clean.startswith(("- [", "* [")):
-            continue
-        m = re.search(r"^[-*]\s*\[(?:The\s+)?`?([^`\]]+)`?", line_clean)
-        if m:
-            item_name = m.group(1).strip()
-            if len(item_name) < 3 or len(item_name) > 80:
-                continue
-
-            instruction = f"In which Rust version was `{item_name}` stabilized or introduced, and what functionality does it provide?"
-            input_text = f"API / Feature: {item_name}\nTarget Rust Version: {version}"
-            output = f"In Rust {version}, `{item_name}` was stabilized in the standard library / compiler.\n\nDetails:\n{line_clean}"
-            micro_pairs.append(
-                {
-                    "instruction": instruction,
-                    "input": input_text,
-                    "output": output,
-                    "_is_version_sample": "true",
-                }
-            )
-    return micro_pairs[:5]  # Limit to top 5 per section to prevent skew
-
-
 def _format_cybersec_alpaca(
     content: str,
     source: str,
@@ -500,7 +460,11 @@ def _extract_all_samples(
                 else:
                     general_samples.append(formatted)
 
-            # Also extract micro Q&A pairs for stabilized APIs
+            example = coding_example(chunk)
+            if example:
+                general_samples.append(
+                    {**example, "_category": "general", "_group": source_group(chunk)}
+                )
             micro_pairs = extract_micro_qa_pairs(chunk)
             for mp in micro_pairs:
                 version_samples.append(
@@ -616,11 +580,11 @@ def connected_groups(samples: list[dict[str, str]]) -> dict[str, list[dict[str, 
     for sample in samples:
         sample.setdefault("_source_group", sample["_group"])
         group = find(sample["_group"])
-        key = output_key(sample)
-        if key in outputs:
-            parents[find(outputs[key])] = find(group)
-        else:
-            outputs[key] = group
+        for key in (output_key(sample), prompt_key(sample)):
+            if key in outputs:
+                parents[find(outputs[key])] = find(group)
+            else:
+                outputs[key] = group
     grouped: dict[str, list[dict[str, str]]] = {}
     for sample in samples:
         sample["_group"] = find(sample["_group"])
@@ -733,6 +697,25 @@ def verify_dataset(directory: Path) -> dict[str, int]:
     return checks
 
 
+def prompt_key(sample: dict[str, str]) -> str:
+    return digest(json.dumps([sample["instruction"].strip(), sample["input"].strip()]))
+
+
+def sample_counts(rows: list[dict[str, str]]) -> dict[str, dict[str, int]]:
+    counts = {}
+    for category in sorted({s["_category"] for s in rows}):
+        subset = [s for s in rows if s["_category"] == category]
+        unique = {record_key(s) for s in subset}
+        prompts = {prompt_key(s) for s in subset}
+        counts[category] = {
+            "unique": len(unique),
+            "repeated": len(subset) - len(unique),
+            "duplicate_prompts": len(subset) - len(prompts),
+            "additional_answers_for_same_prompt": len(unique) - len(prompts),
+        }
+    return counts
+
+
 def generate_dataset(
     chunks_file: Path,
     output_dir: Path,
@@ -794,6 +777,7 @@ def generate_dataset(
                 "rows": len(rows),
                 "groups": len({s["_group"] for s in rows}),
                 "categories": dict(sorted(Counter(s["_category"] for s in rows).items())),
+                "sample_counts": sample_counts(rows),
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             }
         manifest["actual_validation_fraction"] = len(val) / (len(train) + len(val))

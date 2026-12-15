@@ -2,18 +2,153 @@
 
 import copy
 import json
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from lib import version_eval as evaluation
+from lib.coding_eval import check_rust
 from lib.dataset import DEFAULT_RUST_SYSTEM_PROMPT, format_chatml_prompts
 
 
 @pytest.fixture
 def benchmark():
     return evaluation.load_benchmark()
+
+
+def test_historical_tie_is_not_identical():
+    reports = [
+        json.loads((evaluation.BASE_DIR / name).read_text(encoding="utf-8"))
+        for name in ("eval_full_thing_without_lora.json", "eval_full_thing.json")
+    ]
+    comparison = evaluation.compare_reports(*reports)
+    assert comparison["totals"] == {
+        "changed_responses": 22,
+        "gains": 1,
+        "regressions": 1,
+        "ties": 20,
+    }
+    assert (
+        comparison["adapter"]["average_fact_coverage"] < comparison["base"]["average_fact_coverage"]
+    )
+
+
+@pytest.mark.parametrize(
+    "exit_code,outcome",
+    [(0, "passed"), (41, "compile_failed"), (42, "test_failed"), (125, "unverified")],
+)
+def test_coding_isolation(exit_code, outcome):
+    with patch(
+        "lib.coding_eval.subprocess.run", return_value=subprocess.CompletedProcess([], exit_code)
+    ) as run:
+        assert check_rust("coding_iter", "```rust\nexample\n```") == outcome
+    command = run.call_args.args[0]
+    assert "--network=none" in command and "--read-only" in command and "--pull=never" in command
+    assert "example" not in command and run.call_args.kwargs["input"] == b"example\n"
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(), subprocess.TimeoutExpired("docker", 30)])
+def test_unverified_is_not_scored(error):
+    task = evaluation.load_benchmark(evaluation.EXTENSION, 3)[-1]
+    with patch("lib.coding_eval.subprocess.run", side_effect=error):
+        result = evaluation.score_item(task["reference_answer"], task)
+    summary = evaluation.summarize([{"type": "coding", **result}])
+    assert summary["count"] == 0 and summary["coding_outcomes"] == {"unverified": 1}
+
+
+def test_extended_cli_and_formats(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["eval", "--extended", "--benchmark-only"])
+    with patch("lib.version_eval.check_rust", return_value="passed"):
+        evaluation.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["questions"] == 29 and report["categories"]["coding"] == 3
+    assert "### Response:" in evaluation.build_prompt("test", "granite4.2-3B")
+    assert "<|ifm|im_start|>" in evaluation.build_prompt("test", "k2-horizon-3.7B")
+    tasks = evaluation.load_benchmark(evaluation.EXTENSION, 3)
+    assert evaluation.score_item("No, introduced in Rust 1.70.", tasks[1])["rubric_pass"]
+    assert not evaluation.score_item("No.", tasks[2])["rubric_pass"]
+
+
+def test_paired_adapter_checks(benchmark):
+    model = MagicMock(active_adapters=[])
+    with pytest.raises(ValueError, match="active adapter"):
+        evaluation.paired_reports(model, None, "adapter", benchmark[0], None, MagicMock())
+    model.active_adapters = ["default"]
+    with pytest.raises(ValueError, match="enabled"):
+        evaluation.paired_reports(model, None, "adapter", benchmark[0], None, MagicMock())
+
+
+def test_paired_local_peft(tmp_path, monkeypatch, benchmark):
+    from peft import LoraConfig, get_peft_model
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+
+    base, adapter = tmp_path / "base", tmp_path / "adapter"
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(
+            WordLevel({"<unk>": 0, "<pad>": 1, "<eos>": 2, "Rust": 3}, unk_token="<unk>")
+        ),
+        pad_token="<pad>",
+        eos_token="<eos>",
+        unk_token="<unk>",
+    )
+    tokenizer.save_pretrained(base)
+    model = GPT2LMHeadModel(
+        GPT2Config(
+            vocab_size=4,
+            n_positions=32,
+            n_embd=8,
+            n_layer=1,
+            n_head=1,
+            bos_token_id=0,
+            eos_token_id=2,
+        )
+    )
+    model.save_pretrained(base)
+    peft = get_peft_model(model, LoraConfig(r=2, target_modules=["c_attn"], fan_in_fan_out=True))
+    peft.save_pretrained(adapter)
+    with patch("torch.cuda.is_available", return_value=False):
+        report = evaluation.evaluate_model(
+            str(base), str(adapter), benchmark[:1], device="cpu", max_new_tokens=2, paired=True
+        )
+    assert report["probe"]["activity"] == "inconclusive"
+    with torch.no_grad():
+        for name, parameter in peft.named_parameters():
+            if "lora_B" in name:
+                parameter.normal_()
+    peft.save_pretrained(adapter)
+    output = tmp_path / "pair.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "eval",
+            "--paired",
+            "--model",
+            "alodlm-8B",
+            "--model-path",
+            str(base),
+            "--adapter-path",
+            str(adapter),
+            "--max-new-tokens",
+            "2",
+            "--output-file",
+            str(output),
+        ],
+    )
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        patch("lib.version_eval.load_benchmark", return_value=benchmark[:1]),
+    ):
+        evaluation.main()
+    payload = json.loads(output.read_text())
+    assert payload["probe"]["activity"] == "detected"
+    assert payload["base"]["adapter_path"] is None and payload["adapter"]["adapter_path"] == str(
+        adapter
+    )
+    assert len(payload["comparison"]["paired_changes"]) == 1
 
 
 def test_references_pass(benchmark):

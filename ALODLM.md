@@ -16,7 +16,7 @@ This document provides complete instructions for fine-tuning a specialized Rust 
 
 ### LoRA Adapter Design
 
-Because the base model weights represent a standard 36-layer Qwen3 transformer backbone, LoRA fine-tuning in [train_alodlm.py](train_alodlm.py) targets all 7 attention and feed-forward projection matrices across every layer:
+Because the base model weights represent a standard 36-layer Qwen3 transformer backbone, LoRA fine-tuning in [train.py alodlm-8B](train.py) targets all 7 attention and feed-forward projection matrices across every layer:
 
 - **Self-Attention Projections:** `q_proj`, `k_proj`, `v_proj`, `o_proj`
 - **MLP Feed-Forward Projections:** `gate_proj`, `up_proj`, `down_proj`
@@ -41,7 +41,7 @@ git clone https://huggingface.co/amazon/ALoDLM-8B ./models/amazon__ALoDLM-8B
 Once downloaded locally, point `--model-path` to the local directory:
 
 ```bash
-uv run python train_alodlm.py --model-path ./models/amazon__ALoDLM-8B
+uv run python train.py alodlm-8B --model-path ./models/amazon__ALoDLM-8B
 ```
 
 ## 2. Quick Start: Training
@@ -51,7 +51,7 @@ uv run python train_alodlm.py --model-path ./models/amazon__ALoDLM-8B
 Validate your environment, GPU/MPS hardware availability, Python dependencies, and dataset integrity without downloading or loading base model weights:
 
 ```bash
-uv run python train_alodlm.py --dry-run
+uv run python train.py alodlm-8B --dry-run
 ```
 
 This verifies:
@@ -66,7 +66,7 @@ This verifies:
 Run with the default profile (`mac_48gb` on Apple Silicon macOS, `rtx3090_4090` on Linux/CUDA):
 
 ```bash
-uv run python train_alodlm.py
+uv run python train.py alodlm-8B
 ```
 
 > **12 GB GPUs (RTX 4070 / 4070 Ti / 3060):** on Windows the default profile is `rtx4070` (1024-token sequences, 4-bit QLoRA). On Linux the default `rtx3090_4090` profile assumes 24 GB VRAM and fails with `Unsloth: No or negligible GPU memory available for fused cross entropy.` on 12 GB cards, so pass `--hardware-profile rtx4070` explicitly there. Close other GPU-heavy apps (browsers, Docker Desktop, etc.) to free VRAM.
@@ -93,22 +93,22 @@ The training script provides pre-tuned hardware profiles selectable via `--hardw
 
 ```bash
 # Recommended for Apple Silicon Mac (fastest in-memory training, 512 seq length):
-uv run python train_alodlm.py --hardware-profile mac_fast --num-epochs 1
+uv run python train.py alodlm-8B --hardware-profile mac_fast --num-epochs 1
 
 # Train on Apple Silicon Mac with 1024 seq length:
-uv run python train_alodlm.py --hardware-profile mac_48gb
+uv run python train.py alodlm-8B --hardware-profile mac_48gb
 
 # Train on 24GB VRAM GPU (RTX 3090/4090) with 4-bit QLoRA:
-uv run python train_alodlm.py --hardware-profile rtx3090_4090
+uv run python train.py alodlm-8B --hardware-profile rtx3090_4090
 
 # Train on 12GB VRAM GPU (RTX 4070):
-uv run python train_alodlm.py --hardware-profile rtx4070
+uv run python train.py alodlm-8B --hardware-profile rtx4070
 
 # Train on high-memory workstation (RTX 6000 Ada or A100):
-uv run python train_alodlm.py --hardware-profile rtx6000
+uv run python train.py alodlm-8B --hardware-profile rtx6000
 
 # Quick development smoke test:
-uv run python train_alodlm.py --hardware-profile dev
+uv run python train.py alodlm-8B --hardware-profile dev
 ```
 
 ### Apple Silicon Performance & Memory Optimization
@@ -129,7 +129,7 @@ Training automatically saves periodic checkpoints (every 25–50 steps depending
 If a training run is interrupted by system reboot, power outage, or `Ctrl+C`:
 
 ```bash
-uv run python train_alodlm.py --resume
+uv run python train.py alodlm-8B --resume
 ```
 
 The script locates the most recent valid checkpoint containing `trainer_state.json` and resumes training without repeating earlier epochs.
@@ -137,7 +137,7 @@ The script locates the most recent valid checkpoint containing `trainer_state.js
 ### Resume from Specific Checkpoint
 
 ```bash
-uv run python train_alodlm.py --resume-from-checkpoint models/alodlm_8b_rust_lora/checkpoints/checkpoint-50
+uv run python train.py alodlm-8B --resume-from-checkpoint models/alodlm_8b_rust_lora/checkpoints/checkpoint-50
 ```
 
 ## 5. CLI Options Reference

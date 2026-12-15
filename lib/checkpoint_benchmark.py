@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 import random
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +18,7 @@ from accelerate.utils import broadcast_object_list
 from transformers import TrainerCallback, TrainerControl, TrainerState, TrainingArguments
 
 from .config import TrainingConfig
+from .dataset import PromptFormatter, format_probe_prompt
 from .version_eval import (
     BENCHMARK_FILE,
     RUBRIC_VERSION,
@@ -34,29 +35,12 @@ PROBE_IDS = (
     "msrv_lazylock",
 )
 MAX_NEW_TOKENS = 256
-PromptFormatter = Callable[[dict[str, list[str]]], dict[str, list[str]]]
 
 
 def _release_inference_memory(device: torch.device) -> None:
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
-
-
-def format_probe_prompt(question: str, formatter: PromptFormatter) -> str:
-    marker = "__RUST_LORA_BENCHMARK_ANSWER__"
-    text = formatter(
-        {
-            "instruction": [question],
-            "input": [""],
-            "output": [marker],
-        }
-    )["text"][0]
-    if text.count(marker) != 1:
-        raise ValueError(
-            "Training prompt formatter must preserve the assistant answer exactly once"
-        )
-    return text.split(marker, 1)[0]
 
 
 @contextmanager
