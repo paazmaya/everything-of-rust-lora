@@ -38,7 +38,11 @@ MAX_NEW_TOKENS = 256
 
 
 class BroadcastObjectList(Protocol):
-    def __call__(self, object_list: list[bool], *, from_process: int) -> None: ...
+    """Broadcast a Python object list from one distributed worker."""
+
+    def __call__(self, object_list: list[bool], *, from_process: int) -> None:
+        """Broadcast the list in place from the selected process."""
+        ...
 
 
 broadcast_object_list = cast(
@@ -48,6 +52,7 @@ broadcast_object_list = cast(
 
 
 def release_inference_memory(device: torch.device) -> None:
+    """Release allocator memory that can be reused after inference."""
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -55,6 +60,7 @@ def release_inference_memory(device: torch.device) -> None:
 
 @contextmanager
 def isolated_inference(model: Any, device: torch.device) -> Generator[None]:
+    """Temporarily isolate generation state, caches, modes, and RNGs."""
     python_rng = random.getstate()
     numpy_rng = np.random.get_state()
     mps_rng = torch.mps.get_rng_state() if device.type == "mps" else None
@@ -93,6 +99,8 @@ def isolated_inference(model: Any, device: torch.device) -> Generator[None]:
 
 
 class CheckpointBenchmarkCallback(TrainerCallback):
+    """Probe the live model at startup and every checkpoint save."""
+
     def __init__(
         self,
         config: TrainingConfig,
@@ -129,6 +137,7 @@ class CheckpointBenchmarkCallback(TrainerCallback):
         control: TrainerControl,
         **kwargs: Any,
     ) -> None:
+        """Record a baseline or resume baseline before training."""
         del control
         event = "resume_baseline" if state.global_step else "baseline"
         self._run(event, args, state, kwargs["model"])
@@ -140,6 +149,7 @@ class CheckpointBenchmarkCallback(TrainerCallback):
         control: TrainerControl,
         **kwargs: Any,
     ) -> None:
+        """Record benchmark results for the just-saved checkpoint."""
         del control
         self._run("checkpoint", args, state, kwargs["model"])
 

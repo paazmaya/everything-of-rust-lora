@@ -16,6 +16,7 @@ FAMILIES = (
 
 
 def require_coverage(required: tuple[str, ...], present: set[str]) -> None:
+    """Fail when a required source family has no usable records."""
     missing = set(required) - present
     if missing:
         raise ValueError(
@@ -24,11 +25,13 @@ def require_coverage(required: tuple[str, ...], present: set[str]) -> None:
 
 
 def file_digest(path: Path) -> str:
+    """Return a file's SHA-256 digest."""
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def verify_artifacts(path: Path) -> None:
+    """Verify generated split rows, checksums, and provenance."""
     if path.name not in {"train.jsonl", "val.jsonl"}:
         return
     directory = path.parent

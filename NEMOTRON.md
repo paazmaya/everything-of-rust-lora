@@ -18,7 +18,7 @@ This checks:
 - ✅ All dependencies (unsloth, transformers, trl, peft, mamba-ssm)
 - ✅ GPU memory requirements
 - ✅ Training data exists and has correct schema
-- ✅ Configuration files are valid
+- ✅ The selected inline hardware profile and CLI overrides are valid
 
 ### Default Training
 
@@ -87,7 +87,7 @@ Hardware profiles are defined in [nemotron3_nano.py](lib/models/nemotron3_nano.p
 **Model Configuration**
 
 - `DEFAULT_MODEL_NAME`: `NVIDIA/Nemotron-3-Nano-4B`
-- `trust_remote_code`: Enabled via `--trust-remote-code` for models with custom architecture
+- `trust_remote_code`: Off by default; enable it with `--trust-remote-code` for a model that requires custom code
 
 **Training Hyperparameters**
 
@@ -174,9 +174,7 @@ uv run python train.py nemotron3-nano-4B \
   --batch-size 4 \
   --max-seq-length 2048 \
   --num-epochs 5 \
-  --learning-rate 1e-4 \
-  --warmup-steps 50 \
-  --verbose
+  --learning-rate 1e-4
 ```
 
 ### Example 5: Local Model with Remote Code
@@ -202,7 +200,7 @@ For testing on limited hardware:
 ```bash
 uv run python train.py nemotron3-nano-4B \
   --hardware-profile dev \
-  --data-file data/datasets/train_mini.jsonl
+  --data-file data/datasets/train.jsonl
 ```
 
 Uses minimal batch size (1), seq length (512), and gradient accumulation (1) for fast iteration.
@@ -223,7 +221,6 @@ Training Arguments:
   --max-seq-length LENGTH              Maximum sequence length
   --num-epochs EPOCHS                  Training epochs
   --learning-rate RATE                 Adam learning rate
-  --warmup-steps STEPS                 Linear warmup steps
 
 Data Arguments:
   --data-file PATH                     Path to training data (JSONL)
@@ -290,8 +287,8 @@ If validation fails, clear error messages guide you to fix the issue.
 ```
 models/nemotron3_nano_rust_lora/
 ├── adapter_config.json          # LoRA configuration
-├── adapter_model.bin            # LoRA weights
-├── pytorch_model.bin            # LoRA weights (backup)
+├── adapter_model.safetensors     # LoRA weights
+├── benchmark_history.jsonl       # Baseline and checkpoint probes, if enabled
 ├── special_tokens_map.json      # Tokenizer mappings
 ├── tokenizer.json               # BPE tokenizer
 ├── tokenizer.model              # Tokenizer model
@@ -308,22 +305,17 @@ models/nemotron3_nano_rust_lora/
 ```json
 {
   "timestamp": "2026-09-07T12:34:56.789123",
-  "model": "NVIDIA/Nemotron-3-Nano-4B",
-  "hardware_profile": "rtx4070",
+  "model_path": "NVIDIA/Nemotron-3-Nano-4B",
+  "model_family": "Nemotron",
   "variant": "3-Nano",
-  "config": {
-    "training": {
-      "num_epochs": 1,
-      "learning_rate": 0.0002,
-      "batch_size": 1,
-      "gradient_accumulation_steps": 4,
-      "max_seq_length": 1024
-    },
-    "lora": {
-      "r": 16,
-      "lora_alpha": 16
-    }
-  }
+  "num_epochs": 1,
+  "learning_rate": 0.0002,
+  "batch_size": 1,
+  "gradient_accumulation_steps": 4,
+  "max_seq_length": 1024,
+  "lora_r": 16,
+  "lora_alpha": 16,
+  "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 }
 ```
 
@@ -381,7 +373,7 @@ RuntimeError: CUDA out of memory
 ### Missing Dependencies
 
 ```
-ERROR: Missing dependencies: mamba-ssm
+WARNING: `mamba-ssm` is not installed. Model may require this package when trust_remote_code=True.
 ```
 
 **Solution**:
@@ -390,7 +382,7 @@ ERROR: Missing dependencies: mamba-ssm
 pip install mamba-ssm
 ```
 
-This is only needed if using `--trust-remote-code` with certain model variants.
+This is optional unless the selected model's custom code requires it.
 
 ### Data File Not Found
 
@@ -429,31 +421,10 @@ uv run python train.py nemotron3-nano-4B --model-path NVIDIA/Nemotron-3.5-Lightn
 
 The `manifest.json` will show which variant was trained.
 
-## Performance Notes
-
-### Expected Training Time
-
-On RTX 4070 (12GB):
-
-- **Small dataset** (1-5k samples): 30-60 minutes for 3 epochs
-- **Medium dataset** (10-50k samples): 2-6 hours for 3 epochs
-- **Large dataset** (100k+ samples): 12+ hours for 3 epochs
-
-On A100 (40GB):
-
-- **Approximately 3-4x faster** than RTX 4070
-- Can use larger batch sizes and sequence lengths
-
-### Memory Usage
-
-LoRA training with this script uses approximately:
-
-- **Base model**: ~8GB (4B model, 16-bit precision)
-- **Gradients + optimizer state**: ~2-3GB
-- **Batch + cache**: ~1-2GB
-- **Total**: ~12GB for RTX 4070 profile
-
-Reducing batch size, sequence length, or using smaller hardware profile reduces memory usage.
+The `rtx4070` profile is configured for a 12GB card, but actual peak memory depends
+on the selected model revision, driver, framework build, and runtime allocator.
+Use `--dry-run` to verify the configured memory requirement, and reduce batch size
+or sequence length if training reaches an out-of-memory condition.
 
 ## Experiment Tracking with W&B
 
@@ -500,20 +471,22 @@ Useful for comparing multiple training runs and reproducibility.
 ### Export Commands
 
 ```bash
-# Export merged model for Unsloth Studio
+# Export a validated Q8_0 GGUF
 uv run python scripts/11_export_unsloth.py \
   --model models/nemotron3_nano_rust_lora \
   --base NVIDIA/Nemotron-3-Nano-4B \
-  --mode merged-hf \
-  --output-dir models/nemotron3_nano_merged
+  --mode gguf \
+  --quant q8_0 \
+  --output-dir dist/nemotron3-nano-rust-Q8_0 \
+  --output-file nemotron3-nano-rust-Q8_0.gguf \
+  --llama-cpp-dir external/llama.cpp
 
-# Serve in llama-server with special reasoning tokens
-llama-server \
-  --model models/nemotron3_nano_merged/nemotron3_nano_Q8_0.gguf \
+# Run with llama-cli and special reasoning tokens
+external/llama.cpp/build/bin/llama-cli \
+  --model dist/nemotron3-nano-rust-Q8_0/nemotron3-nano-rust-Q8_0.gguf \
   --special \
   --ctx-size 32768 \
-  --temp 0.6 --top-p 0.95 \
-  --port 8001
+  --temp 0.6 --top-p 0.95
 
 # Or export to Ollama
 uv run python scripts/09_create_modelfile.py \

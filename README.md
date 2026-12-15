@@ -11,7 +11,7 @@ This project contains the complete pipeline to train a specialized LoRA adapter 
 
 1. **Data Collection** (Scripts 01-05): Scrapes Rust Book, docs.rs, GitHub, ESP-RS, and Blogs.
 2. **Transformation** (Script 06): Cleans, chunks, and deduplicates the data.
-3. **Vector/Graph Storage** (Script 07): Stores data in ChromaDB for easy 6-month incremental updates.
+3. **Vector Storage** (Script 07): Stores data in ChromaDB for querying and incremental updates.
 4. **Dataset Creation** (Script 08): Converts chunks into Alpaca instruction-response format.
 5. **Training** ([train.py](train.py)): Trains LoRA using Unsloth or Transformers/PEFT.
 6. **Agent Serving** (`serve_coding_agent.py`): Serves base model + LoRA over an OpenAI-compatible API for coding agents.
@@ -67,7 +67,7 @@ To speed up collection on large repositories, set your GitHub token:
 export GITHUB_TOKEN="ghp_your_personal_access_token"
 ```
 
-Generate a token at: https://github.com/settings/tokens (requires `repo` and `read:user` scopes)
+Generate a token at: https://github.com/settings/tokens. The collectors only need permission for the repositories and data they access.
 
 ### Running Data Collection
 
@@ -135,7 +135,7 @@ Generate a token at: https://github.com/settings/tokens (requires `repo` and `re
 3. **Store in Vector Database (For Updates & Version-Aware RAG):**
 
    ```bash
-   # Index all chunks into ChromaDB using Google DeepMind EmbeddingGemma-2 (~540MB)
+   # Index all chunks into ChromaDB using Google DeepMind EmbeddingGemma-2
    uv run python scripts/07_vector_store.py
 
    # Reset and re-index from scratch
@@ -379,25 +379,19 @@ Studio, and Hugging Face publication workflow.
 
 The Nemotron 3 Nano training script provides production-grade features including validation, checkpointing, and hardware-aware configuration.
 
-1. **Review the configuration:**
-
-   ```bash
-   cat config/nemotron_training_config.yaml
-   ```
-
-2. **Validate configuration before training (recommended):**
+1. **Validate the recipe before training (recommended):**
 
    ```bash
    uv run python train.py nemotron3-nano-4B --dry-run
    ```
 
-3. **Run training with default settings (RTX 4070 profile):**
+2. **Run training with default settings (RTX 4070 profile):**
 
    ```bash
    uv run python train.py nemotron3-nano-4B
    ```
 
-4. **Alternative: Use different hardware profile:**
+3. **Alternative: Use a different hardware profile:**
 
    ```bash
    # RTX 6000 (24GB VRAM)
@@ -410,7 +404,7 @@ The Nemotron 3 Nano training script provides production-grade features including
    uv run python train.py nemotron3-nano-4B --hardware-profile dev
    ```
 
-5. **Resume from checkpoint:**
+4. **Resume from checkpoint:**
 
    ```bash
    # Automatically resume from latest checkpoint:
@@ -420,7 +414,7 @@ The Nemotron 3 Nano training script provides production-grade features including
    uv run python train.py nemotron3-nano-4B --resume-from-checkpoint models/nemotron3_nano_rust_lora/checkpoints/checkpoint-50
    ```
 
-6. **Enable experiment tracking (optional W&B):**
+5. **Enable experiment tracking (optional W&B):**
    ```bash
    uv run python train.py nemotron3-nano-4B --wandb-project my-project --wandb-entity my-team
    ```
@@ -431,7 +425,7 @@ The Nemotron 3 Nano training script provides production-grade features including
 - **Hardware Profiles**: Predefined settings for RTX 4070 (12GB), RTX 6000 (24GB), A100 (40GB), A100 80GB, and dev profiles
 - **Checkpointing**: Automatically saves checkpoints every 50 steps, resumable training supported
 - **Experiment Tracking**: Saves training metadata to `models/nemotron3_nano_rust_lora/manifest.json` for artifact lineage
-- **Flexible Configuration**: YAML-based config with CLI overrides for custom settings
+- **Flexible Configuration**: Inline recipe defaults and hardware profiles with CLI overrides
 - **Dry-Run Mode**: Validate setup without training
 
 **Training Parameters (RTX 4070 default):**
@@ -451,11 +445,10 @@ uv run python train.py nemotron3-nano-4B \
   --batch-size 2 \
   --max-seq-length 2048 \
   --num-epochs 5 \
-  --learning-rate 1e-4 \
-  --verbose
+  --learning-rate 1e-4
 ```
 
-### Option D: Training IFM K2-Horizon 3.7B (Recommended for Coding Agents)
+### Option E: Training IFM K2-Horizon 3.7B (Recommended for Coding Agents)
 
 IFM K2-Horizon-3.7B is a 3.7B dense model purpose-built for agentic execution, reasoning, and coding (512K native context). See [K2_HORIZON.md](K2_HORIZON.md) for complete details.
 
@@ -667,7 +660,7 @@ Use [scripts/11_export_unsloth.py](scripts/11_export_unsloth.py) to export merge
 ```bash
 # 1. Export merged 16-bit model with chat_template.jinja for Unsloth Studio
 uv run python scripts/11_export_unsloth.py \
-  --model models/granite_rust_lora \
+  --model models/granite_4.2_8b_rust_lora \
   --base ibm-granite/granite-4.2-8b \
   --mode merged-hf
 
@@ -712,13 +705,10 @@ Because we stored the raw data in ChromaDB (a local vector database), you do not
    ```
 
 3. **Update the Vector Store:**
-   Instead of re-indexing everything, update specific sources:
 
-   ```python
-   from scripts.07_vector_store import VectorStore
-   vs = VectorStore()
-   # Deletes old docs_rs chunks, adds new ones
-   vs.update_source("docs_rs", "data/processed/docs_rs_chunks.jsonl")
+   ```bash
+   # Upserts the current chunks into the ChromaDB collection.
+   uv run python scripts/07_vector_store.py
    ```
 
 4. **Re-generate Dataset & Re-train:**

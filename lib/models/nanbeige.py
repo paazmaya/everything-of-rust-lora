@@ -1,3 +1,5 @@
+"""Nanbeige profiles, target modules, and prompt formatting."""
+
 from typing import Any
 
 from ..dataset import DEFAULT_RUST_SYSTEM_PROMPT

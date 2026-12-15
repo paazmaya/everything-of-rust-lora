@@ -164,14 +164,14 @@ options:
 ```bash
 # Export merged model for Unsloth Studio
 uv run python scripts/11_export_unsloth.py \
-    --model models/granite_rust_lora \
+    --model models/granite_4.2_8b_rust_lora \
     --base ibm-granite/granite-4.2-8b \
     --mode merged-hf \
     --output-dir models/granite_4.2_8b_merged
 
 # Export for Ollama
 uv run python scripts/10_export_ollama.py \
-    --model models/granite_rust_lora \
+    --model models/granite_4.2_8b_rust_lora \
     --base ibm-granite/granite-4.2-8b \
     --name rust-granite-8b \
     --quant q4_k_m

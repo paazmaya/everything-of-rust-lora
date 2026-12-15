@@ -5,6 +5,7 @@ from typing import Any, cast
 
 
 def extract_micro_qa_pairs(chunk: dict[str, Any]) -> list[dict[str, str]]:
+    """Derive version and MSRV questions from explicit stabilization records."""
     raw_meta = chunk.get("metadata")
     if not isinstance(raw_meta, dict):
         return []
@@ -44,6 +45,7 @@ def extract_micro_qa_pairs(chunk: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def coding_example(chunk: dict[str, Any]) -> dict[str, str] | None:
+    """Extract a complete source-backed Rust example when available."""
     if chunk.get("source_type") != "official_docs":
         return None
     match = re.search(

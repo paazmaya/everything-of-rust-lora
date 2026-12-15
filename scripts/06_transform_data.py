@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Validate, normalize, and version-chunk collected source records."""
+
 import argparse
 import hashlib
 import json
@@ -58,16 +60,20 @@ def _resolve_source_type(dir_name: str) -> str:
 
 
 def family_for(source_type: str) -> str:
+    """Map raw source types to required collector families."""
     return "blogs" if source_type == "best_practices" else source_type
 
 
 def document_text(doc: dict[str, Any]) -> str:
+    """Return the primary text representation of a raw record."""
     if doc.get("content"):
         return doc["content"]
     return "\n\n".join(filter(None, (doc.get("question_body"), doc.get("answer_body"))))
 
 
 class DataTransformer:
+    """Transform raw JSON records into deduplicated corpus chunks."""
+
     def __init__(self):
         self.output_dir = PROCESSED_DIR
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -94,9 +100,11 @@ class DataTransformer:
         self.counts: dict[str, Counter[str]] = {}
 
     def count_tokens(self, text: str) -> int:
+        """Estimate the token count using the configured encoding."""
         return len(self.tokenizer.encode_ordinary(text)) if self.tokenizer else len(text) // 4
 
     def clean(self, text: str) -> str:
+        """Remove control characters and outer line breaks."""
         text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
         return text.strip("\r\n")
 
@@ -216,6 +224,7 @@ class DataTransformer:
         return True, None
 
     def count_json_files(self, dir_path: Path) -> int:
+        """Count raw JSON files below a directory."""
         if not dir_path.exists():
             return 0
         return sum(1 for _ in dir_path.rglob("*.json") if _.is_file())
@@ -392,6 +401,7 @@ class DataTransformer:
         return chunks
 
     def process_dir(self, dir_path: Path, source_type: str) -> list[dict[str, Any]]:
+        """Transform valid current-run records from one raw directory."""
         chunks: list[dict[str, Any]] = []
         if not dir_path.exists():
             return chunks
@@ -439,6 +449,7 @@ class DataTransformer:
         return chunks
 
     def run_all(self, families: tuple[str, ...] = FAMILIES) -> None:
+        """Transform selected families and atomically publish the corpus."""
         print("Transforming data...")
 
         raw_dirs = sorted(

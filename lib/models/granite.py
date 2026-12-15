@@ -1,3 +1,5 @@
+"""IBM Granite variants and hardware profiles."""
+
 import re
 from typing import Any
 

@@ -312,6 +312,7 @@ def validate_gguf(
 
 
 def check_base_identity(adapter_dir: Path, base_model: str) -> dict[str, Any]:
+    """Verify that adapter lineage matches the requested training base."""
     config = read_json(adapter_dir / "adapter_config.json")
     manifest = adapter_dir / "manifest.json"
     sources = [config.get("base_model_name_or_path")]
@@ -632,6 +633,7 @@ def export_runtime_adapter(
     llama_cpp_dir: Path,
     output: Path | None = None,
 ) -> None:
+    """Validate or convert a standalone adapter for a supported runtime."""
     from gguf import GGUFReader
 
     config = check_base_identity(adapter_dir, base_model)

@@ -74,7 +74,9 @@ PromptFormatter = Callable[[dict[str, list[str]]], dict[str, list[str]]]
 
 
 class _RawDataset(Protocol):
-    def map(self, function: PromptFormatter, *, batched: bool) -> Any: ...
+    def map(self, function: PromptFormatter, *, batched: bool) -> Any:
+        """Apply a batched prompt formatter."""
+        ...
 
 
 class _LoadDataset(Protocol):
@@ -85,6 +87,7 @@ load_dataset: _LoadDataset = import_module("datasets").load_dataset
 
 
 def format_probe_prompt(question: str, formatter: PromptFormatter) -> str:
+    """Build a training-native prompt ending at the assistant answer."""
     marker = "__RUST_LORA_BENCHMARK_ANSWER__"
     text = formatter({"instruction": [question], "input": [""], "output": [marker]})["text"][0]
     if text.count(marker) != 1:
@@ -136,6 +139,7 @@ def _split_document(
     identity: str,
 ) -> list[dict[str, Any]]:
     def measure(output: str) -> tuple[dict[str, Any], int]:
+        """Format one output and measure its encoded length."""
         part: dict[str, Any] = {**row, "output": output}
         batch = {key: [value] for key, value in part.items() if key != "text"}
         part["text"] = formatter(batch)["text"][0]
@@ -160,6 +164,7 @@ def _split_document(
 
 def _expand_rows(dataset: Any, expanded: dict[int, list[dict[str, Any]]]) -> Any:
     def expand(batch: dict[str, list[Any]], indices: list[int]) -> dict[str, list[Any]]:
+        """Expand selected rows into prevalidated document parts."""
         result: dict[str, list[Any]] = {key: [] for key in batch}
         result.setdefault("_source_row", [])
         for offset, index in enumerate(indices):

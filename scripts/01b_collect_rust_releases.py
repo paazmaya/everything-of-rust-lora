@@ -49,6 +49,7 @@ FENCED_BLOCK = r"^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n(?s:.*?)(?:^ {0,3}(?P=fenc
 
 
 def get_http_headers() -> dict[str, str]:
+    """Build optional authenticated GitHub request headers."""
     headers = {"User-Agent": USER_AGENT}
     token = os.environ.get("GITHUB_TOKEN")
     if token:
@@ -291,6 +292,7 @@ def build_consecutive_diff_summary(
 
 
 def main() -> None:
+    """Collect rustc release notes, announcements, and migration diffs."""
     headers = get_http_headers()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 

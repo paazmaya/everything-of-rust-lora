@@ -8,7 +8,7 @@ This document provides complete instructions for training a Rust expert LoRA ada
 
 - **Base Model:** `Qwen/Qwen3.5-4B`
 - **Architecture:** Causal LM with ChatML formatting
-- **Context Length:** 32K context window
+- **Context Length:** 262,144 tokens
 - **Precision Recommendation:** 16-bit `bfloat16` LoRA is strongly recommended. 4-bit QLoRA is not recommended for the Qwen 3.5 series to prevent degraded reasoning precision.
 - **LoRA Configuration:** $r=16$, $\alpha=16$, dropout $0.0$ targeting all 7 projection matrices (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`)
 - **Prompt Format:** Native ChatML template with Rust systems prompt
@@ -172,19 +172,21 @@ with `ADAPTER=models/qwen3_5_4b_rust_lora`, the original Qwen3.5-4B GGUF and
 ### Export Commands
 
 ```bash
-# Export merged model for Unsloth Studio
+# Export a merged Q4_K_M GGUF for local inference
 uv run python scripts/11_export_unsloth.py \
     --model models/qwen3_5_4b_rust_lora \
     --base Qwen/Qwen3.5-4B \
-    --mode merged-hf \
-    --output-dir models/qwen3_5_4b_merged
+    --mode gguf \
+    --quant q4_k_m \
+    --output-dir dist/qwen3.5-4b-rust-Q4_K_M \
+    --output-file qwen3.5-4b-rust-Q4_K_M.gguf \
+    --llama-cpp-dir external/llama.cpp
 
-# Serve with llama-server
-llama-server \
-    --model models/qwen3_5_4b_merged/qwen3.5-4b-UD-Q4_K_XL.gguf \
+# Run with llama-cli
+external/llama.cpp/build/bin/llama-cli \
+    --model dist/qwen3.5-4b-rust-Q4_K_M/qwen3.5-4b-rust-Q4_K_M.gguf \
     --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.0 \
-    --chat-template-kwargs '{"enable_thinking":true}' \
-    --port 8001
+    --chat-template-kwargs '{"enable_thinking":true}'
 ```
 
 For detailed multi-model quantization recipes and Dynamic 3.0 benchmarks, see [QUANTIZIZE.md](QUANTIZIZE.md).

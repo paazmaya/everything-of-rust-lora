@@ -22,12 +22,14 @@ logger = logging.getLogger("rust_lora.cache")
 
 
 def is_record(value: object) -> TypeGuard[dict[str, Any]]:
+    """Return whether a value is a string-keyed JSON object."""
     return isinstance(value, dict) and all(
         isinstance(key, str) for key in cast(dict[object, object], value)
     )
 
 
 def is_array(value: object) -> TypeGuard[list[object]]:
+    """Return whether a value is a JSON array."""
     return isinstance(value, list)
 
 

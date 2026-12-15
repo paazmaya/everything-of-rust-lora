@@ -63,7 +63,7 @@ This verifies:
 - Apple Silicon MPS acceleration or CUDA GPU availability
 - System memory capacity (minimum 8.0 GB for Mac, 12.0 GB for CUDA)
 - Core fine-tuning dependencies (`transformers`, `peft`, `trl`, `torch`)
-- Training dataset schema in [data/datasets/train.jsonl](data/datasets/train.jsonl)
+- Training dataset schema in `data/datasets/train.jsonl`
 
 ### Step 2: Start Training
 
@@ -79,8 +79,8 @@ This executes training with:
 - In-memory execution without disk offload
 - Gradient checkpointing enabled to minimize activation memory
 - Effective batch size of 8 (`batch_size=1`, `gradient_accumulation_steps=8`)
-- Checkpointing every 25 steps to [models/qwen3_8_4b_rust_lora/checkpoints/](models/qwen3_8_4b_rust_lora/checkpoints/)
-- Final adapter saved to [models/qwen3_8_4b_rust_lora](models/qwen3_8_4b_rust_lora)
+- Checkpointing every 25 steps to `models/qwen3_8_4b_rust_lora/checkpoints/`
+- Final adapter saved to `models/qwen3_8_4b_rust_lora`
 
 ### Step 3: Resuming an Interrupted Run
 
@@ -139,7 +139,7 @@ Hardware profiles are managed in [qwen.py](lib/models/qwen.py):
 - **Precision:** `bfloat16` (or `float32` fallback if MPS unsupported)
 - **LoRA Parameters:** $r=16$, $\alpha=16$, dropout $0.0$, bias `"none"`
 - **Learning Rate:** $2 \times 10^{-4}$ with cosine scheduler and 10 warmup steps
-- **Epochs:** 1 epoch over [data/datasets/train.jsonl](data/datasets/train.jsonl)
+- **Epochs:** 1 epoch over `data/datasets/train.jsonl`
 - **Prompt Format:** Native ChatML format (`<|im_start|>`, `<|im_end|>`) with Rust system prompt
 
 ## 4. Exporting & Deployment
@@ -168,6 +168,8 @@ uv run python scripts/10_export_ollama.py \
 Test inference in Ollama:
 
 ```bash
+ollama create rust-qwen3-8-4b \
+  -f models/rust-qwen3-8-4b_gguf/Modelfile
 ollama run rust-qwen3-8-4b "Write a thread-safe lock-free ring buffer in Rust using atomic operations."
 ```
 
@@ -201,15 +203,13 @@ Output should display:
 
 ```text
 Apple Silicon Metal Performance Shaders (MPS) available.
-Preflight checks passed: Environment and dataset are valid.
+All preflight validation checks passed successfully!
 ```
 
 ### Adapter Parameter Count
 
 When model loading completes, the trainable parameter summary should reflect all 12 target projections:
 
-```text
-trainable params: ~32,000,000 || all params: ~4,200,000,000 || trainable%: ~0.76%
-```
-
-Both `linear_attn` and `self_attn` blocks will contain active `lora_A` and `lora_B` tensors on the active compute device (`mps`).
+Inspect the trainable-parameter summary for `lora_A`/`lora_B` tensors in both
+`linear_attn` and `self_attn` blocks. Exact counts depend on the selected base
+revision and PEFT version.

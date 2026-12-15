@@ -1,3 +1,5 @@
+"""Amazon ALoDLM hardware profiles."""
+
 from typing import Any
 
 HARDWARE_PROFILES: dict[str, dict[str, Any]] = {

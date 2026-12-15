@@ -554,10 +554,12 @@ def _stratify_and_mix(
 
 
 def digest(text: str) -> str:
+    """Return the SHA-256 digest of UTF-8 text."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def source_group(chunk: dict[str, Any]) -> str:
+    """Build a stable identity for one source document and version."""
     meta = chunk.get("metadata", {})
     if not is_record(meta):
         meta = {}
@@ -577,17 +579,21 @@ def source_group(chunk: dict[str, Any]) -> str:
 
 
 def output_key(sample: dict[str, str]) -> str:
+    """Hash a normalized training output."""
     return digest(re.sub(r"\s+", "", sample["output"]).casefold())
 
 
 def record_key(sample: dict[str, str]) -> str:
+    """Hash the exact Alpaca fields of one record."""
     return digest(json.dumps([sample[k] for k in ("instruction", "input", "output")]))
 
 
 def connected_groups(samples: list[dict[str, str]]) -> dict[str, list[dict[str, str]]]:
+    """Merge source, prompt, and output-linked rows into holdout groups."""
     parents: dict[str, str] = {}
 
     def find(group: str) -> str:
+        """Resolve and compress a source group's union-find root."""
         parents.setdefault(group, group)
         root = group
         while parents[root] != root:
@@ -654,6 +660,7 @@ def audit_splits(
     train: list[dict[str, str]],
     val: list[dict[str, str]],
 ) -> dict[str, int]:
+    """Reject overlaps between training and validation evidence."""
     checks = {
         "exact_record_overlap": len({record_key(s) for s in train} & {record_key(s) for s in val}),
         "normalized_output_overlap": len(
@@ -721,10 +728,12 @@ def verify_dataset(directory: Path) -> dict[str, int]:
 
 
 def prompt_key(sample: dict[str, str]) -> str:
+    """Hash a normalized Alpaca prompt."""
     return digest(json.dumps([sample["instruction"].strip(), sample["input"].strip()]))
 
 
 def sample_counts(rows: list[dict[str, str]]) -> dict[str, dict[str, int]]:
+    """Summarize unique and repeated records by category."""
     counts: dict[str, dict[str, int]] = {}
     for category in sorted({s["_category"] for s in rows}):
         subset = [s for s in rows if s["_category"] == category]
@@ -746,6 +755,7 @@ def generate_dataset(
     seed: int = 3407,
     families: tuple[str, ...] = (),
 ) -> dict[str, Any]:
+    """Generate, audit, and atomically publish deterministic dataset splits."""
     RNG.seed(seed)
     general, version, cybersec, total_chunks = _extract_all_samples(
         chunks_file, cutoff_date, families
@@ -853,6 +863,7 @@ def generate_dataset(
 
 
 def main() -> None:
+    """Generate or verify the training dataset artifacts."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=3407)
     parser.add_argument("--chunks-file", type=Path, default=BASE_DIR / DEFAULT_CHUNKS_FILE)

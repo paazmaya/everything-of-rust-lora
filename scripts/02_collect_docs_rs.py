@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Collect versioned crate API documentation from docs.rs and crates.io."""
+
 import hashlib
 import io
 import logging
@@ -36,6 +38,8 @@ HTML_EXT = ".html"
 
 
 class DocsRsCollector:
+    """Collect configured crate documentation with multiple fallbacks."""
+
     def __init__(self):
         self.output_base = RAW_DIR
         session = requests.Session()
@@ -47,6 +51,7 @@ class DocsRsCollector:
         self.crates = self.config["libraries"]
 
     def count_docs(self, out_dir: Path) -> int:
+        """Count collected JSON documents below a directory."""
         if not out_dir.exists():
             return 0
         return sum(1 for _ in out_dir.rglob("*.json") if _.is_file())
@@ -401,6 +406,7 @@ class DocsRsCollector:
     def collect_crate_version(
         self, crate: dict[str, Any], version: str, is_latest: bool = False
     ) -> list[dict[str, Any]]:
+        """Collect one crate version using the first successful strategy."""
         name = str(crate["name"])
         out_dir = self.output_base / "docs_rs" / name / version
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -419,6 +425,7 @@ class DocsRsCollector:
         return self._extract_from_crate_tarball(crate, name, version, is_latest)
 
     def collect_crate(self, crate: dict[str, Any]) -> list[dict[str, Any]]:
+        """Collect every configured version of one crate."""
         name = str(crate["name"])
         configured_versions = crate.get("versions")
         if configured_versions and is_array(configured_versions):
@@ -434,6 +441,7 @@ class DocsRsCollector:
             return self.collect_crate_version(crate, resolved_version, is_latest=True)
 
     def run_all(self) -> None:
+        """Collect documentation for every configured crate."""
         print("Collecting docs.rs...")
         before_count = self.count_docs(self.output_base / "docs_rs")
         for crate in tqdm(self.crates):

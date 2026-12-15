@@ -31,6 +31,7 @@ VERSION_RE = re.compile(r"(?<![\w.])(1\.\d+)(?:\.(\d+))?(?!\w|\.\d)")
 
 
 def normalize(text: str) -> str:
+    """Normalize benchmark text for bounded literal comparisons."""
     text = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", text)
     text = re.sub(r"https?://\S+", "", text)
     text = text.lower().replace("`", "").replace("**", "")
@@ -40,6 +41,7 @@ def normalize(text: str) -> str:
 
 
 def contains(text: str, alias: str) -> bool:
+    """Check an alias without matching inside larger words."""
     pattern = re.escape(normalize(alias)).replace(r"\ ", r"\s+")
     return re.search(r"(?<!\w)" + pattern + r"(?!\w)", text) is not None
 
@@ -51,6 +53,7 @@ def score_response(response: str, expected_keywords: list[str]) -> tuple[float, 
 
 
 def version_checks(text: str, item: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return version contradictions and facts needing review."""
     contradictions: list[str] = []
     review: list[str] = []
     expected_version = item.get("answer_version")
@@ -79,6 +82,7 @@ def version_checks(text: str, item: dict[str, Any]) -> tuple[list[str], list[str
 
 
 def decision_checks(text: str, decision: str | None) -> tuple[bool, list[str], list[str]]:
+    """Check the explicit compatibility decision and contradictions."""
     contradictions: list[str] = []
     review: list[str] = []
     decision_match = re.match(r"^(?:answer:\s*)?(yes|no)\b", text)
@@ -96,6 +100,7 @@ def decision_checks(text: str, decision: str | None) -> tuple[bool, list[str], l
 
 
 def review_checks(text: str, item: dict[str, Any]) -> list[str]:
+    """Flag uncertain or ambiguous response language for review."""
     review: list[str] = []
     if re.search(r"\b(?:not sure|do not know|don't know|maybe|perhaps|might be)\b", text):
         review.append("uncertain_answer")
@@ -115,6 +120,7 @@ def review_checks(text: str, item: dict[str, Any]) -> list[str]:
 
 
 def score_item(response: str, item: dict[str, Any]) -> dict[str, Any]:
+    """Score one response with the source-backed benchmark rubric."""
     if item["type"] == "coding":
         outcome = check_rust(item["id"], response)
         return {
@@ -154,6 +160,7 @@ def score_item(response: str, item: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_facts(item: dict[str, Any]) -> None:
+    """Validate required fact identifiers and bounded aliases."""
     facts = item.get("facts")
     if not isinstance(facts, list) or (
         not facts and not (item["type"] == "msrv_check" and item.get("decision"))
@@ -179,6 +186,7 @@ def validate_facts(item: dict[str, Any]) -> None:
 
 
 def validate_item(item: dict[str, Any], version: int = RUBRIC_VERSION) -> None:
+    """Validate one benchmark item and its reference answer."""
     categories = CATEGORIES | {"coding"} if version == 3 else CATEGORIES
     if item.get("type") not in categories or item.get("benchmark_version") != version:
         raise ValueError(f"{item['id']}: invalid category or benchmark version")
@@ -207,6 +215,7 @@ def validate_item(item: dict[str, Any], version: int = RUBRIC_VERSION) -> None:
 
 
 def validate_optional_fields(item: dict[str, Any]) -> None:
+    """Validate optional rubric constraints and version lists."""
     for key in ("forbidden", "context_versions", "allowed_versions"):
         if key in item and (
             not isinstance(item[key], list)
@@ -223,6 +232,7 @@ def validate_optional_fields(item: dict[str, Any]) -> None:
 def load_benchmark(
     path: Path = BENCHMARK_FILE, version: int = RUBRIC_VERSION
 ) -> list[dict[str, Any]]:
+    """Load and validate a JSONL benchmark."""
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
     for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -246,6 +256,7 @@ def load_benchmark(
 
 
 def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize eligible rubric, review, truncation, and coding results."""
     eligible = [
         r
         for r in results
@@ -253,6 +264,7 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
     ]
 
     def metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Compute aggregate metrics for one eligible subset."""
         count = len(rows)
         facts = [r["fact_coverage"] for r in rows if r["fact_coverage"] is not None]
         return {
@@ -279,6 +291,7 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def saved_rows_by_id(saved: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Validate and index rows from a saved evaluation report."""
     rows = saved.get("results")
     if not isinstance(rows, list) or not rows:
         raise ValueError("Saved report must contain nonempty results")
@@ -298,6 +311,7 @@ def saved_rows_by_id(saved: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def rescore(saved: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rescore unchanged saved questions against the current benchmark."""
     by_id = saved_rows_by_id(saved)
     if set(by_id) != {item["id"] for item in items}:
         raise ValueError("Saved report and benchmark ID sets differ")
@@ -333,6 +347,7 @@ def rescore(saved: dict[str, Any], items: list[dict[str, Any]]) -> list[dict[str
 
 
 def audit_dataset(directory: Path, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Audit exact benchmark overlap with generated dataset splits."""
     questions = {normalize(item["question"]): item["id"] for item in items}
     references = {normalize(item["reference_answer"]): item["id"] for item in items}
     report: dict[str, Any] = {
@@ -368,6 +383,7 @@ def audit_dataset(directory: Path, items: list[dict[str, Any]]) -> dict[str, Any
 
 
 def build_prompt(question: str, model_name: str | None = None) -> str:
+    """Format a benchmark question with a registered training template."""
     from .models import MODELS
 
     return format_probe_prompt(
@@ -381,6 +397,7 @@ def decode_completion(
     prompt_length: int,
     max_new_tokens: int,
 ) -> dict[str, Any]:
+    """Slice generated tokens and classify the completion finish reason."""
     generated = tokens[prompt_length:].tolist()
     eos_id = tokenizer.eos_token_id
     ended = eos_id in generated
@@ -408,6 +425,7 @@ def evaluate_model(
     model_name: str | None = None,
     paired: bool = False,
 ) -> dict[str, Any]:
+    """Run the benchmark against a base model or attached adapter."""
     if not items or batch_size < 1 or max_new_tokens < 1:
         raise ValueError("Nonempty items and positive batch/token limits required")
     import torch
@@ -442,6 +460,7 @@ def evaluate_model(
     model.eval()
 
     def report(path: str | None) -> dict[str, Any]:
+        """Build a reproducible report for one adapter state."""
         return {
             "model_path": model_path,
             "adapter_path": path,
@@ -480,6 +499,7 @@ def paired_reports(
     model_name: str | None,
     report: Callable[[str | None], dict[str, Any]],
 ) -> dict[str, Any]:
+    """Compare disabled and enabled adapters on one loaded model."""
     import torch
 
     if not adapter_path or not model.active_adapters:
@@ -497,6 +517,7 @@ def paired_reports(
     ).to(model.device)
 
     def logits() -> Any:
+        """Capture deterministic last-token logits for the probe."""
         with torch.no_grad():
             return model(**probe).logits[0, -1].float().cpu().clone()
 
@@ -535,6 +556,7 @@ def generate_rows(
     max_new_tokens: int,
     model_name: str | None,
 ) -> list[dict[str, Any]]:
+    """Generate and score batched model responses."""
     import torch
 
     results: list[dict[str, Any]] = []
@@ -576,6 +598,7 @@ def generate_rows(
 
 
 def write_report(path: Path, payload: dict[str, Any]) -> None:
+    """Write a report without replacing an existing evidence file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     # Evaluation artifacts must never silently replace original evidence.
     with path.open("x", encoding="utf-8") as f:
@@ -584,6 +607,7 @@ def write_report(path: Path, payload: dict[str, Any]) -> None:
 
 
 def compare_reports(base: dict[str, Any], adapter: dict[str, Any]) -> dict[str, Any]:
+    """Validate and summarize a matched base-versus-adapter comparison."""
     for field in (
         "benchmark_sha256",
         "benchmark_ids",
@@ -649,6 +673,7 @@ def compare_reports(base: dict[str, Any], adapter: dict[str, Any]) -> dict[str, 
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse and validate evaluation CLI arguments."""
     from .models import MODELS
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -689,6 +714,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def benchmark_inputs(args: argparse.Namespace) -> tuple[list[dict[str, Any]], str, int]:
+    """Load selected benchmark inputs and fingerprint every scoring asset."""
     items = load_benchmark(args.benchmark_file)
     digest = hashlib.sha256(args.benchmark_file.read_bytes())
     if args.extended:
@@ -708,6 +734,7 @@ def finish_report(
     benchmark_hash: str,
     version: int,
 ) -> None:
+    """Finalize, summarize, persist, and print an evaluation report."""
     reports = (payload["base"], payload["adapter"]) if args.paired else (payload,)
     for report in reports:
         report.update(
@@ -733,6 +760,7 @@ def finish_report(
 
 
 def main() -> None:
+    """Run the selected validation, audit, rescoring, or inference mode."""
     args = parse_args()
     if args.compare_files:
         if (

@@ -101,7 +101,7 @@ Every raw document and processed chunk carries explicit version identity:
 Standard deduplication creates a content hash `sha256(content)`. If two different versions of a library share unchanged methods or documentation, content-only deduplication deletes the chunk from one of the versions, creating holes in the older or newer version's context.
 
 To solve this, the pipeline uses a **composite key**:
-$$\text{hash} = \text{sha256}(\text{source\_type} : \text{library} : \text{version} : \text{content})[:20]$$
+$$\text{hash} = \text{sha256}(\text{source\_type} : \text{library} : \text{version} : \text{title} : \text{content})[:20]$$
 
 - Exact duplicates within the _same_ version are removed.
 - Equivalent content across _different_ versions is preserved so each version maintains complete documentation integrity.
@@ -215,8 +215,9 @@ uv run python scripts/07_vector_store.py --list-versions --library axum
 #### 4. Python RAG Usage Example
 
 ```python
-from scripts.07_vector_store import VectorStore
+import runpy
 
+VectorStore = runpy.run_path("scripts/07_vector_store.py")["VectorStore"]
 store = VectorStore()
 
 # 1. Single-version retrieval
@@ -236,7 +237,7 @@ diff = store.query_version_migration(
 )
 ```
 
-## 7. Dataset Generation for LoRA Training (`08_create_dataset.py`)
+### Dataset examples
 
 The dataset generator creates version-grounded instructions in Alpaca format:
 

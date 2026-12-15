@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Collect Rust feeds, blogs, and best-practice sites."""
+
 import hashlib
 import logging
 import re
@@ -31,11 +33,18 @@ CONFIG_DIR = BASE_DIR / "config"
 
 
 class FeedEntry(Protocol):
+    """Typed subset of a feedparser entry."""
+
     link: str
     title: str
 
-    def get(self, key: str, default: str | None = None) -> Any: ...
-    def __getitem__(self, key: str) -> Any: ...
+    def get(self, key: str, default: str | None = None) -> Any:
+        """Get an optional feed field."""
+        ...
+
+    def __getitem__(self, key: str) -> Any:
+        """Get a required feed field."""
+        ...
 
 
 def extract_feed_version(entry: FeedEntry) -> tuple[str, str]:
@@ -71,6 +80,8 @@ def extract_site_version(link: str) -> tuple[str, str]:
 
 
 class BlogsCollector:
+    """Collect configured feeds and web documentation."""
+
     def __init__(self) -> None:
         self.output_base: Path = RAW_DIR
         session = requests.Session()
@@ -94,11 +105,13 @@ class BlogsCollector:
         ]
 
     def count_files(self, out_dir: Path) -> int:
+        """Count collected JSON files below a directory."""
         if not out_dir.exists():
             return 0
         return sum(1 for _ in out_dir.rglob("*.json") if _.is_file())
 
     def collect_feed(self, url: str, rel: str, name: str | None = None) -> None:
+        """Collect and persist entries from one feed."""
         source_name = name or rel.split("/")[-1]
         entries: list[FeedEntry] = import_module("feedparser").parse(url).entries
 
@@ -152,6 +165,7 @@ class BlogsCollector:
                 logger.warning(f"Error processing {entry.link}: {type(e).__name__}: {e}")
 
     def collect_github_repo(self, url: str, rel: str, name: str | None = None) -> None:
+        """Collect a GitHub repository README used as a web source."""
         source_name = name or rel.split("/")[-1]
         out_dir = self.output_base / rel
         logger.info(f"Collecting GitHub repo {source_name} from {url}")
@@ -319,6 +333,7 @@ class BlogsCollector:
                 queue.append(next_url)
 
     def collect_site(self, url: str, rel: str, name: str | None = None) -> None:
+        """Collect one best-practice or framework site."""
         out_dir = self.output_base / rel
         source_name = name or rel.split("/")[-1]
 
@@ -362,6 +377,7 @@ class BlogsCollector:
                 logger.warning(f"Error processing {current_url}: {type(e).__name__}: {e}")
 
     def run_all(self) -> None:
+        """Collect all configured feeds and sites."""
         print("Collecting Blogs & Best Practices...")
         before_count = sum(
             self.count_files(self.output_base / rel) for _, rel, _ in self.feeds + self.sites

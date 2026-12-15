@@ -11,6 +11,7 @@ _CONTROLS = "button, .copy-path, #copy-path, .copy-button, a.doc-anchor"
 
 
 def page_title(main: Tag, fallback: str) -> str:
+    """Extract a cleaned heading from a documentation fragment."""
     heading = main.find("h1") or main.find(["h2", "h3"])
     if not heading:
         return fallback
@@ -77,6 +78,7 @@ def _protect_inline(root: Tag, prefix: str, snippets: dict[str, str]) -> None:
 
 
 def to_markdown(main: Tag) -> str:
+    """Convert a documentation fragment while preserving code boundaries."""
     # Crawlers still need the original links after extraction.
     root = deepcopy(main)
     for node in root.select(f"script, style, nav, {_CONTROLS}"):
@@ -106,6 +108,7 @@ def to_markdown(main: Tag) -> str:
 
 
 def rustdoc_page(soup: BeautifulSoup, fallback: str) -> tuple[str, str]:
+    """Extract the title and Markdown body from a rustdoc page."""
     main = soup.find("main") or soup.find(id="main-content")
     if not main:
         blocks = soup.select(".docblock")

@@ -43,6 +43,7 @@ LOG_SEPARATOR = "=" * 50
 
 
 def get_http_headers() -> dict[str, str]:
+    """Build optional authenticated GitHub request headers."""
     headers = {"User-Agent": USER_AGENT}
     token = os.environ.get("GITHUB_TOKEN")
     if token:
@@ -140,6 +141,8 @@ def _get_dict(data: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 class CybersecCollector:
+    """Collect dated Rust security, tooling, and hardening records."""
+
     def __init__(self) -> None:
         self.output_base = CYBERSEC_DIR
         self.output_base.mkdir(parents=True, exist_ok=True)
@@ -1390,6 +1393,7 @@ class CybersecCollector:
         return count
 
     def run_all(self) -> None:
+        """Collect every configured cybersecurity source family."""
         logger.info(LOG_SEPARATOR)
         logger.info(" Starting Cybersecurity Intelligence Collection")
         logger.info(f" Knowledge Cutoff Date: {self.cutoff_date}")

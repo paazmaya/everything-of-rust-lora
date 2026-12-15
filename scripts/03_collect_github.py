@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Collect versioned repository documentation from GitHub."""
+
 import base64
 import binascii
 import hashlib
@@ -60,6 +62,8 @@ def split_changelog(content: str) -> list[tuple[str, str]]:
 
 
 class GitHubCollector:
+    """Collect README, release, and project documentation files."""
+
     def __init__(self):
         self.output_base = RAW_DIR
         self.github_token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -121,6 +125,7 @@ class GitHubCollector:
             sys.exit(1)
 
     def count_files(self, out_dir: Path) -> int:
+        """Count collected JSON files below a directory."""
         if not out_dir.exists():
             return 0
         return sum(1 for _ in out_dir.rglob("*.json") if _.is_file())
@@ -160,6 +165,7 @@ class GitHubCollector:
         return "main", "main"
 
     def get_file(self, repo: str, path: str, ref: str | None = None) -> str | None:
+        """Fetch and decode one UTF-8 repository file."""
         try:
             url = f"https://api.github.com/repos/{repo}/contents/{path}"
             if ref:
@@ -266,6 +272,7 @@ class GitHubCollector:
         )
 
     def collect_repo(self, repo: str) -> None:
+        """Collect configured documentation files from one repository."""
         library_name = self.repo_to_name.get(repo, repo.split("/")[-1])
         tag, version = self._resolve_repo_version(repo)
         repo_slug = repo.replace("/", "_")
@@ -308,6 +315,7 @@ class GitHubCollector:
         time.sleep(0.2)
 
     def run_all(self) -> None:
+        """Collect documentation from all configured repositories."""
         print("Collecting GitHub...")
         before_count = self.count_files(self.output_base / "github")
         for repo in tqdm(self.repos):

@@ -145,6 +145,7 @@ BASE_MODEL_METADATA: dict[str, dict[str, str]] = {
 
 
 def get_base_metadata(base_key: str) -> dict[str, str]:
+    """Resolve a supported base-model metadata profile."""
     normalized_key = (
         "k2_horizon" if base_key.lower() in ("k2", "k2-horizon", "k2_horizon") else base_key.lower()
     )
@@ -156,6 +157,7 @@ def get_base_metadata(base_key: str) -> dict[str, str]:
 
 
 def safe_yaml_scalar(raw: Any) -> str:
+    """Render a value as a conservative YAML scalar."""
     text = str(raw)
     if "\n" in text:
         escaped = text.replace("'", "''")
@@ -167,10 +169,12 @@ def safe_yaml_scalar(raw: Any) -> str:
 
 
 def yaml_list(items: list[str], indent: int = 2) -> list[str]:
+    """Render string values as an indented YAML sequence."""
     return [" " * indent + f"- {safe_yaml_scalar(item)}" for item in items]
 
 
 def load_adapter_config(adapter_dir: Path) -> dict[str, object]:
+    """Load an adapter's PEFT configuration."""
     config_path = adapter_dir / "adapter_config.json"
     if not config_path.exists():
         raise FileNotFoundError(
@@ -181,6 +185,7 @@ def load_adapter_config(adapter_dir: Path) -> dict[str, object]:
 
 
 def inventory_files(adapter_dir: Path) -> list[str]:
+    """List user-visible files in an adapter directory."""
     return sorted(
         [
             str(path.name)
@@ -191,6 +196,7 @@ def inventory_files(adapter_dir: Path) -> list[str]:
 
 
 def format_adapter_config(adapter_config: dict[str, object]) -> list[str]:
+    """Render selected PEFT settings as YAML lines."""
     parts: list[str] = []
     for key in [
         "r",
@@ -238,6 +244,7 @@ def build_modelfile_content(
     adapter_config: dict[str, object],
     base_override: str | None = None,
 ) -> str:
+    """Build the adapter metadata manifest."""
     base_reference = base_override or base_metadata["reference"]
     created_at = datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat()
     adapter_id = str(adapter_config.get("adapter_id", "unknown"))
@@ -439,6 +446,7 @@ def create_modelfile(
     base_override: str | None = None,
     output_path: Path | None = None,
 ) -> Path:
+    """Write an Ollama Modelfile and companion LoRA manifest."""
     if not adapter_dir.is_dir():
         raise ValueError(f"Adapter path must be a directory: {adapter_dir}")
 

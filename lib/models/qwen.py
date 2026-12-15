@@ -1,3 +1,5 @@
+"""Qwen model profiles and architecture-specific targets."""
+
 from typing import Any
 
 QWEN_PROFILES: dict[str, dict[str, Any]] = {

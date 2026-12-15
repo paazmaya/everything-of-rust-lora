@@ -20,6 +20,8 @@ CUDA_PROFILE = "rtx4070" if sys.platform == "win32" else "rtx3090_4090"
 
 @dataclass(frozen=True)
 class Model:
+    """Registered model defaults, prompt format, and hardware constraints."""
+
     defaults: TrainingConfig
     profiles: dict[str, dict[str, Any]]
     profile: str
@@ -29,6 +31,7 @@ class Model:
     detect_variant: Callable[[str], str] | None = None
 
     def configure(self, args: argparse.Namespace) -> TrainingConfig:
+        """Apply CLI overrides and profile-specific model detection."""
         config = apply_args_to_config(deepcopy(self.defaults), args, self.profiles)
         if self.detect_variant:
             config.variant = self.detect_variant(config.model_path)
@@ -141,6 +144,7 @@ MODELS = {
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Dispatch the selected model name to the shared training CLI."""
     argv = sys.argv[1:] if argv is None else argv
     selector = argparse.ArgumentParser(
         description="Train a Rust LoRA. Use MODEL --help for options."

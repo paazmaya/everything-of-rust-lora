@@ -68,6 +68,8 @@ CONTENT_TYPE_JSON = "application/json"
 
 
 class Tokenizer(Protocol):
+    """Tokenizer operations required by the serving engine."""
+
     pad_token: str | None
     eos_token: str | None
     pad_token_id: int | None
@@ -79,25 +81,42 @@ class Tokenizer(Protocol):
         tools: list[dict[str, Any]] | None,
         tokenize: bool,
         add_generation_prompt: bool,
-    ) -> str: ...
+    ) -> str:
+        """Render a model-native prompt from OpenAI messages."""
+        ...
 
-    def __call__(self, text: str, *, return_tensors: str) -> Any: ...
+    def __call__(self, text: str, *, return_tensors: str) -> Any:
+        """Tokenize a prompt into model tensors."""
+        ...
 
-    def decode(self, token_ids: Any, *, skip_special_tokens: bool) -> str: ...
+    def decode(self, token_ids: Any, *, skip_special_tokens: bool) -> str:
+        """Decode generated token IDs."""
+        ...
 
 
 class GenerativeModel(Protocol):
+    """Causal generation operations required by the serving engine."""
+
     @property
-    def device(self) -> torch.device: ...
+    def device(self) -> torch.device:
+        """Return the model device."""
+        ...
 
-    def to(self, device: str | torch.device) -> Any: ...
+    def to(self, device: str | torch.device) -> Any:
+        """Move the model to a device."""
+        ...
 
-    def eval(self) -> Any: ...
+    def eval(self) -> Any:
+        """Switch the model to inference mode."""
+        ...
 
-    def generate(self, **kwargs: Any) -> torch.Tensor: ...
+    def generate(self, **kwargs: Any) -> torch.Tensor:
+        """Generate output token tensors."""
+        ...
 
 
 def parse_object_list(value: object, field: str) -> list[dict[str, Any]]:
+    """Validate and type a JSON list of objects."""
     if not isinstance(value, list):
         raise ValueError(f"{field} must be a list of objects")
     parsed: list[dict[str, Any]] = []
@@ -118,6 +137,7 @@ def parse_chat_request(
     int,
     bool,
 ]:
+    """Validate an OpenAI chat-completions request body."""
     payload: object = json.loads(body)
     if not isinstance(payload, dict):
         raise ValueError("request body must be a JSON object")
@@ -523,11 +543,13 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
     def do_OPTIONS(self):
+        """Answer browser CORS preflight requests."""
         self.send_response(200)
         self._set_cors_headers()
         self.end_headers()
 
     def do_GET(self):
+        """Serve model metadata and health endpoints."""
         if self.path in ["/v1/models", "/models"]:
             self.send_response(200)
             self._set_cors_headers()
@@ -564,6 +586,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        """Serve streaming and non-streaming chat completions."""
         if self.path not in ["/v1/chat/completions", "/chat/completions"]:
             self.send_response(404)
             self.end_headers()
@@ -634,6 +657,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    """Run the one-shot test or start the HTTP server."""
     parser = argparse.ArgumentParser(
         description="Serve IFM K2-Horizon-3.7B with Rust LoRA for Coding Agents",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,

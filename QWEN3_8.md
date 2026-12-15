@@ -187,6 +187,7 @@ Upon training completion, weights are stored in:
 models/qwen3_8_27b_rust_lora/
 ├── adapter_config.json        # LoRA rank (16), alpha (16), target modules
 ├── adapter_model.safetensors  # Trained 27B LoRA adapter weights
+├── benchmark_history.jsonl    # Baseline and checkpoint probe results, if enabled
 ├── manifest.json              # Hyperparameters, model metadata, and training duration
 ├── special_tokens_map.json
 ├── tokenizer_config.json
@@ -220,26 +221,26 @@ model = PeftModel.from_pretrained(model, adapter_path)
 
 To export the adapter for [Unsloth Studio](https://unsloth.ai/docs/new/studio/chat), llama.cpp, or Ollama:
 
-1. **Export Merged Model for Unsloth Studio:**
+1. **Export a validated merged GGUF:**
 
    ```bash
    uv run python scripts/11_export_unsloth.py \
        --model models/qwen3_8_27b_rust_lora \
        --base Qwen/Qwen3.8-27B \
-       --mode merged-hf \
-       --output-dir models/qwen3_8_27b_merged
+       --mode gguf \
+       --quant q4_k_m \
+       --output-dir dist/qwen3.8-27b-rust-Q4_K_M \
+       --output-file qwen3.8-27b-rust-Q4_K_M.gguf \
+       --llama-cpp-dir external/llama.cpp \
+       --smoke-test
    ```
 
-2. **Serve with Multi-Token Prediction (MTP) Speculative Decoding:**
-   Deploy with llama-server or Unsloth Studio using speculative MTP layers (1.4x-2.2x inference speedup):
+2. **Run the generated GGUF with llama.cpp:**
 
    ```bash
-   llama-server \
-       --model models/qwen3_8_27b_UD_Q4_K_XL.gguf \
-       --spec-type draft-mtp --spec-draft-n-max 2 \
-       --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
-       --chat-template-kwargs '{"reasoning_effort":"medium"}' \
-       --port 8001
+   external/llama.cpp/build/bin/llama-cli \
+       --model dist/qwen3.8-27b-rust-Q4_K_M/qwen3.8-27b-rust-Q4_K_M.gguf \
+       --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
    ```
 
 3. **Dynamic 3.0 Quantization Selection:**

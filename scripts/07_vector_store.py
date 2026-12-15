@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Index processed chunks and run version-aware semantic queries."""
+
 import argparse
 import hashlib
 import json
@@ -70,6 +72,7 @@ class EmbeddingGemmaEmbeddingFunction(EmbeddingFunction[Any]):
 
     @staticmethod
     def name() -> str:
+        """Return ChromaDB's stable embedding-function name."""
         return "embeddinggemma_2"
 
     def _prepare_text(self, text: str) -> str:
@@ -78,6 +81,7 @@ class EmbeddingGemmaEmbeddingFunction(EmbeddingFunction[Any]):
         return f"title: none | text: {text}"
 
     def __call__(self, input: Any) -> Embeddings:
+        """Embed document strings with normalized semantic representations."""
         processed = [self._prepare_text(str(doc)) for doc in input]
         encode_kwargs: dict[str, Any] = {
             "normalize_embeddings": True,
@@ -95,6 +99,8 @@ NomicGGUFEmbeddingFunction = EmbeddingGemmaEmbeddingFunction
 
 
 class VectorStore:
+    """Manage the persistent ChromaDB corpus index."""
+
     def __init__(
         self,
         model_name: str = DEFAULT_EMBEDDING_MODEL,
@@ -206,6 +212,7 @@ class VectorStore:
         return ids
 
     def index(self, filepath: Path, batch_size: int = 32) -> None:
+        """Incrementally index valid chunks from a JSONL corpus."""
         if not filepath.exists():
             print(f"Error: {filepath} does not exist.")
             return
@@ -350,6 +357,7 @@ class VectorStore:
         return {k: sorted(v) for k, v in libs.items()}
 
     def update_source(self, source_type: str, chunks_file: Path) -> None:
+        """Replace one source family's records from a chunk file."""
         print(f"Updating source '{source_type}'...")
         get_result = self.collection.get()
         ids_list = get_result.get("ids") or []
@@ -405,6 +413,7 @@ def _handle_search_query(store: VectorStore, args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    """Run the vector indexing or query command."""
     parser = argparse.ArgumentParser(description="Vector store indexer and RAG query CLI")
     parser.add_argument(
         "--index", action="store_true", help="Index all processed chunks into ChromaDB"

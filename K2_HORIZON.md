@@ -185,14 +185,12 @@ To package and run in Ollama:
      --base IFM/K2-Horizon-3.7B
    ```
 
-3. **High-Speed Inference with MoE CPU Offloading:**
-   K2-Horizon's sparse MoE architecture can be accelerated using llama.cpp's expert offload regex:
+3. **Run the exported Ollama GGUF directly with llama.cpp:**
 
    ```bash
-   llama-cli \
-     --model models/k2_horizon_rust_Q4_K_M.gguf \
+   external/llama.cpp/build/bin/llama-cli \
+     --model models/rust-k2-horizon_gguf/rust-k2-horizon-q4_k_m.gguf \
      --n-gpu-layers 99 \
-     -ot ".ffn_.*_exps.=CPU" \
      --temp 0.6 --min-p 0.01 --top-p 0.95 \
      --ctx-size 65536
    ```

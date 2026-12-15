@@ -75,10 +75,18 @@ select = [
   "C", # flake8-comprehensions
   "B", # flake8-bugbear
   "UP", # pyupgrade
+  "D100", # public module docstrings
+  "D101", # public class docstrings
+  "D102", # public method docstrings
+  "D103", # public function docstrings
+  "D104", # public package docstrings
 ]
 ignore = [
   "E501", # line too long, handled by formatter
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["D100", "D101", "D102", "D103"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

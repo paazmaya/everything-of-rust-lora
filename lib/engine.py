@@ -36,11 +36,15 @@ DEFAULT_ENGINE_LOGGER = "rust_lora.engine"
 
 
 class _PretrainedFactory[T](Protocol):
-    def from_pretrained(self, path: str, /, **kwargs: Any) -> T: ...
+    def from_pretrained(self, path: str, /, **kwargs: Any) -> T:
+        """Load an object from a model identifier or path."""
+        ...
 
 
 class _Trainable(Protocol):
-    def train(self, *, resume_from_checkpoint: str | None = None) -> TrainOutput: ...
+    def train(self, *, resume_from_checkpoint: str | None = None) -> TrainOutput:
+        """Train from scratch or resume at a checkpoint."""
+        ...
 
 
 def _peft_bias(value: str) -> Literal["none", "all", "lora_only"]:
@@ -94,6 +98,7 @@ def patch_caching_allocator_warmup() -> None:
                 def safe_caching_allocator_warmup(
                     model: Any, expanded_device_map: Any, hf_quantizer: Any
                 ) -> None:
+                    """Run warmup while tolerating unsupported accelerator paths."""
                     try:
                         orig_warmup(model, expanded_device_map, hf_quantizer)
                     except (RuntimeError, ValueError) as exc:

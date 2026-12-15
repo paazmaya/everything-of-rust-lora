@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Collect versioned ESP-RS and embedded Rust documentation."""
+
 import hashlib
 import logging
 import re
@@ -28,6 +30,8 @@ CONFIG_DIR = BASE_DIR / "config"
 
 
 class ESPCollector:
+    """Collect configured embedded documentation sites."""
+
     def __init__(self):
         self.output_base = RAW_DIR
         session = requests.Session()
@@ -46,6 +50,7 @@ class ESPCollector:
         ]
 
     def count_files(self, out_dir: Path) -> int:
+        """Count collected JSON files below a directory."""
         if not out_dir.exists():
             return 0
         return sum(1 for _ in out_dir.rglob("*.json") if _.is_file())
@@ -278,6 +283,7 @@ class ESPCollector:
         return False
 
     def collect_site(self, base_url: str, out_rel: str) -> None:
+        """Collect one embedded documentation site."""
         # Try fast print.html extraction first
         if self._collect_via_print_html(base_url, out_rel):
             return
@@ -289,6 +295,7 @@ class ESPCollector:
         self.collect_page_recursive(base_url, base_domain, base_path, out_rel)
 
     def run_all(self) -> None:
+        """Collect every configured embedded documentation source."""
         print("Collecting ESP-RS and embedded documentation...")
         before_count = sum(self.count_files(self.output_base / rel) for _, rel, _ in self.sites)
         for url, rel, name in self.sites:

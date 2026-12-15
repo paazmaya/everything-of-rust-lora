@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Collect versioned official Rust documentation into raw JSON."""
+
 import hashlib
 import logging
 import re
@@ -48,6 +50,8 @@ def extract_doc_version(url: str, soup: BeautifulSoup | None = None) -> tuple[st
 
 
 class RustDocCollector:
+    """Crawl configured official Rust documentation sources."""
+
     def __init__(self) -> None:
         self.output_base: Path = RAW_DIR
         session = requests.Session()
@@ -99,6 +103,7 @@ class RustDocCollector:
         )
 
     def count_output_files(self, out_dir: Path) -> int:
+        """Count collected JSON files below a directory."""
         if not out_dir.exists():
             return 0
         return sum(1 for _ in out_dir.rglob("*.json") if _.is_file())
@@ -217,6 +222,7 @@ class RustDocCollector:
                 logger.warning(f"Error collecting {current_url}: {type(e).__name__}: {e}")
 
     def collect_site(self, base_url: str, source_name: str, out_dir: str) -> None:
+        """Collect one configured documentation site."""
         output_dir = self.output_base / out_dir
         parsed_base = urlparse(base_url)
         base_domain = parsed_base.netloc
@@ -227,6 +233,7 @@ class RustDocCollector:
         self.collect_site_recursive(base_url, source_name, output_dir, base_domain, base_path)
 
     def run_all(self) -> None:
+        """Collect every configured official documentation source."""
         print("Collecting official Rust documentation...")
 
         # Get all source directories before collection

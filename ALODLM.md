@@ -59,7 +59,7 @@ This verifies:
 - Apple Silicon Metal Performance Shaders (MPS) or NVIDIA CUDA availability
 - System memory capacity (minimum 16.0 GB on Mac, 12.0 GB on CUDA)
 - Core dependencies (`transformers`, `peft`, `trl`, `torch`)
-- Training dataset schema and formatting in [data/datasets/train.jsonl](data/datasets/train.jsonl)
+- Training dataset schema and formatting in `data/datasets/train.jsonl`
 
 ### Step 2: Start Training
 

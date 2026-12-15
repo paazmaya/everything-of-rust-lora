@@ -1,3 +1,5 @@
+"""NVIDIA Nemotron profiles and variant detection."""
+
 from typing import Any
 
 HARDWARE_PROFILES: dict[str, dict[str, Any]] = {

@@ -33,6 +33,7 @@ timeout -k 1 3 ./check || exit 42
 
 
 def check_rust(task: str, response: str) -> str:
+    """Compile and test a generated Rust response in an isolated container."""
     block = re.search(r"```(?:rust|rs)?\s*\n(.*?)```", response, re.DOTALL)
     code = block[1] if block else response
     harness = "use answer::*; fn main() {" + TESTS[task] + "}"

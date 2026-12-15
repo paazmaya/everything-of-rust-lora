@@ -74,7 +74,7 @@ git clone https://github.com/ggml-org/llama.cpp.git external/llama.cpp
 git -C external/llama.cpp checkout fdbe493884ea993bd5caf510827fc8acf5d29b3c
 cmake -S external/llama.cpp -B external/llama.cpp/build -DLLAMA_CURL=OFF
 cmake --build external/llama.cpp/build --config Release \
-  --target llama-quantize llama-cli -j
+  --target llama-quantize llama-cli llama-server llama-imatrix -j
 ```
 
 Then replace the four variables for any registered or explicitly supplied
@@ -175,7 +175,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from pathlib import Path
 
-adapter_dir = Path("models/granite_rust_lora")
+adapter_dir = Path("models/granite_4.2_8b_rust_lora")
 weights_path = adapter_dir / "adapter_model.safetensors"
 tensors = load_file(str(weights_path))
 
@@ -259,7 +259,7 @@ def compress_lora_rank(adapter_dir: Path, target_rank: int = 16) -> None:
         json.dump(config, f, indent=2)
     print(f"Saved rank-{target_rank} truncated adapter to {out_dir}")
 
-compress_lora_rank(Path("models/granite_rust_lora"), target_rank=16)
+compress_lora_rank(Path("models/granite_4.2_8b_rust_lora"), target_rank=16)
 ```
 
 ### Method C: Standalone GGUF Adapter Conversion (`convert_lora_to_gguf.py`)
@@ -268,21 +268,21 @@ compress_lora_rank(Path("models/granite_rust_lora"), target_rank=16)
 
 ```bash
 # Clone llama.cpp if not already present
-git clone https://github.com/ggerganov/llama.cpp.git external/llama.cpp
+git clone https://github.com/ggml-org/llama.cpp.git external/llama.cpp
 
 # Convert standalone PEFT LoRA directory to GGUF adapter
-python3 external/llama.cpp/convert_lora_to_gguf.py \
-    models/granite_rust_lora \
-    --outfile models/granite_rust_lora/granite_rust_adapter.gguf \
+uv run python external/llama.cpp/convert_lora_to_gguf.py \
+    models/granite_4.2_8b_rust_lora \
+    --outfile models/granite_4.2_8b_rust_lora/granite_rust_adapter.gguf \
     --base-model-id ibm-granite/granite-4.2-8b
 ```
 
 You can now load a quantized $Q4\_K\_M$ base model and attach the LoRA on the fly:
 
 ```bash
-llama-cli \
+external/llama.cpp/build/bin/llama-cli \
     -m models/granite-4.2-8b-Q4_K_M.gguf \
-    --lora models/granite_rust_lora/granite_rust_adapter.gguf \
+    --lora models/granite_4.2_8b_rust_lora/granite_rust_adapter.gguf \
     -p "<|start_of_role|>user<|end_of_role|>Write a thread-safe Rust LRU cache.<|end_of_text|><|start_of_role|>assistant<|end_of_role|>"
 ```
 
@@ -341,16 +341,16 @@ and extra memory for RustingStrata's adapted weights. No runner inference was te
 
 #### Standalone in Ollama via `ADAPTER`
 
-Run the updated [scripts/09_create_modelfile.py](scripts/09_create_modelfile.py) to generate both the rich metadata manifest ([models/granite_rust_lora/lora_manifest.yaml](models/granite_rust_lora/lora_manifest.yaml)) and a valid executable Ollama Modelfile:
+Run the updated [scripts/09_create_modelfile.py](scripts/09_create_modelfile.py) to generate both `lora_manifest.yaml` and a valid executable Ollama Modelfile in the adapter directory:
 
 ```bash
 uv run python scripts/09_create_modelfile.py \
-    --model models/granite_rust_lora \
+    --model models/granite_4.2_8b_rust_lora \
     --name rust-granite-adapter \
     --base granite
 ```
 
-Inspect the generated [models/granite_rust_lora/Modelfile](models/granite_rust_lora/Modelfile):
+Inspect the generated `models/granite_4.2_8b_rust_lora/Modelfile`:
 
 ```modelfile
 FROM ibm-granite/granite-4.2-8b
@@ -372,7 +372,7 @@ SYSTEM """You are an expert Rust programmer..."""
 Register and run in Ollama:
 
 ```bash
-ollama create rust-granite -f models/granite_rust_lora/Modelfile
+ollama create rust-granite -f models/granite_4.2_8b_rust_lora/Modelfile
 ollama run rust-granite "Explain zero-cost abstractions in Rust."
 ```
 
@@ -382,12 +382,12 @@ Use [scripts/11_export_unsloth.py](scripts/11_export_unsloth.py) with `--mode ad
 
 ```bash
 uv run python scripts/11_export_unsloth.py \
-    --model models/granite_rust_lora \
+    --model models/granite_4.2_8b_rust_lora \
     --base ibm-granite/granite-4.2-8b \
     --mode adapter
 ```
 
-This populates `models/granite_rust_lora_adapter_unsloth/` with:
+This populates `models/granite_4.2_8b_rust_lora_adapter_unsloth/` with:
 
 - `adapter_config.json` & `adapter_model.safetensors`
 - Tokenizer files (`tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`)
@@ -515,22 +515,22 @@ section are retained for advanced per-tensor or imatrix workflows.
 ```bash
 # Step 1: Export merged weights with deterministic generation config
 uv run python scripts/11_export_unsloth.py \
-    --model models/granite_rust_lora \
+    --model models/granite_4.2_8b_rust_lora \
     --base ibm-granite/granite-4.2-8b \
     --mode merged-hf \
     --output-dir models/granite_4.2_8b_merged
 
 # Step 2: Convert to intermediate GGUF (FP16)
-python3 external/llama.cpp/convert_hf_to_gguf.py \
+uv run python external/llama.cpp/convert_hf_to_gguf.py \
     models/granite_4.2_8b_merged \
     --outfile models/granite_4.2_8b_merged/granite-f16.gguf \
     --outtype f16
 
 # Step 3: Quantize with protected output tensor
-llama-quantize models/granite_4.2_8b_merged/granite-f16.gguf models/granite_4.2_8b_UD_Q4_K_XL.gguf Q4_K_M
+external/llama.cpp/build/bin/llama-quantize models/granite_4.2_8b_merged/granite-f16.gguf models/granite_4.2_8b_UD_Q4_K_XL.gguf Q4_K_M
 
 # Step 4: Run in llama-cli with deterministic parameters
-llama-cli \
+external/llama.cpp/build/bin/llama-cli \
     --model models/granite_4.2_8b_UD_Q4_K_XL.gguf \
     --temp 0.0 --top-k 0 --top-p 1.0 \
     --ctx-size 32768 \
@@ -548,12 +548,8 @@ llama-cli \
 
 #### Unsloth Specific Optimizations
 
-1. **MoE CPU Expert Offloading (`-ot` regex):** Offload sparse MLP expert layers to system RAM while retaining dense attention projections in GPU/Metal memory:
-   - `-ot ".ffn_.*_exps.=CPU"` (offloads all experts to RAM, consuming only ~4GB VRAM)
-   - `-ot ".ffn_(up|down)_exps.=CPU"` (partial offload for systems with 12-16GB VRAM)
-2. **Native INT4 Base Fidelity:** K2-Horizon's underlying architecture was pre-quantized in INT4. Exporting to `UD-Q4_K_XL` incurs virtually zero quantization loss.
-3. **Delimiter Syntax & Stop Tokens:** Delimiters use `<|ifm|im_start|>` and `<|ifm|im_end|>`. Unsloth bug fix: EOS must be `<|im_end|>` (never `[EOS]`).
-4. **Recommended Sampling:** `temperature=0.6, min_p=0.01, top_p=0.95`.
+1. **Delimiter Syntax & Stop Tokens:** Delimiters use `<|ifm|im_start|>` and `<|ifm|im_end|>`.
+2. **Recommended Sampling:** `temperature=0.6, min_p=0.01, top_p=0.95`.
 
 ```bash
 # Step 1: Export merged weights with K2 delimiters
@@ -565,14 +561,13 @@ uv run python scripts/11_export_unsloth.py \
     --output-dir models/k2_horizon_merged
 
 # Step 2: Convert to GGUF and quantize to UD-Q4_K_XL
-python3 external/llama.cpp/convert_hf_to_gguf.py models/k2_horizon_merged --outfile models/k2_horizon-f16.gguf --outtype f16
-llama-quantize models/k2_horizon-f16.gguf models/k2_horizon_UD_Q4_K_XL.gguf Q4_K_M
+uv run python external/llama.cpp/convert_hf_to_gguf.py models/k2_horizon_merged --outfile models/k2_horizon-f16.gguf --outtype f16
+external/llama.cpp/build/bin/llama-quantize models/k2_horizon-f16.gguf models/k2_horizon_UD_Q4_K_XL.gguf Q4_K_M
 
-# Step 3: Run with MoE CPU offloading
-llama-cli \
+# Step 3: Run the generated GGUF
+external/llama.cpp/build/bin/llama-cli \
     --model models/k2_horizon_UD_Q4_K_XL.gguf \
     --n-gpu-layers 99 \
-    -ot ".ffn_.*_exps.=CPU" \
     --temp 0.6 --min-p 0.01 \
     --ctx-size 65536
 ```
@@ -602,11 +597,11 @@ uv run python scripts/11_export_unsloth.py \
     --output-dir models/nemotron3_nano_merged
 
 # Step 2: Convert to GGUF & quantize
-python3 external/llama.cpp/convert_hf_to_gguf.py models/nemotron3_nano_merged --outfile models/nemotron3-f16.gguf --outtype f16
-llama-quantize models/nemotron3-f16.gguf models/nemotron3_nano_Q8_0.gguf Q8_0
+uv run python external/llama.cpp/convert_hf_to_gguf.py models/nemotron3_nano_merged --outfile models/nemotron3-f16.gguf --outtype f16
+external/llama.cpp/build/bin/llama-quantize models/nemotron3-f16.gguf models/nemotron3_nano_Q8_0.gguf Q8_0
 
 # Step 3: Run with special thinking tokens enabled
-llama-cli \
+external/llama.cpp/build/bin/llama-cli \
     --model models/nemotron3_nano_Q8_0.gguf \
     --special \
     --ctx-size 65536 \
@@ -642,11 +637,11 @@ uv run python scripts/11_export_unsloth.py \
     --output-dir models/qwen3_5_4b_merged
 
 # Step 2: Convert and quantize to UD-Q4_K_XL
-python3 external/llama.cpp/convert_hf_to_gguf.py models/qwen3_5_4b_merged --outfile models/qwen3.5-4b-f16.gguf --outtype f16
-llama-quantize models/qwen3.5-4b-f16.gguf models/qwen3.5-4b_UD_Q4_K_XL.gguf Q4_K_M
+uv run python external/llama.cpp/convert_hf_to_gguf.py models/qwen3_5_4b_merged --outfile models/qwen3.5-4b-f16.gguf --outtype f16
+external/llama.cpp/build/bin/llama-quantize models/qwen3.5-4b-f16.gguf models/qwen3.5-4b_UD_Q4_K_XL.gguf Q4_K_M
 
 # Step 3: Serve via llama-server with thinking enabled
-llama-server \
+external/llama.cpp/build/bin/llama-server \
     --model models/qwen3.5-4b_UD_Q4_K_XL.gguf \
     --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0.0 \
     --chat-template-kwargs '{"enable_thinking":true}' \
@@ -685,20 +680,20 @@ uv run python scripts/11_export_unsloth.py \
     --output-dir models/qwen3_8_27b_merged
 
 # Step 2: Convert to multi-shard GGUF
-python3 external/llama.cpp/convert_hf_to_gguf.py \
+uv run python external/llama.cpp/convert_hf_to_gguf.py \
     models/qwen3_8_27b_merged \
     --outfile models/qwen3_8_27b_merged/qwen3.8-27b-f16.gguf \
     --outtype f16
 
 # Step 3: Quantize with imatrix to UD-Q4_K_XL
-llama-quantize \
+external/llama.cpp/build/bin/llama-quantize \
     --imatrix models/qwen3_8_27b_merged/rust.imatrix \
     models/qwen3_8_27b_merged/qwen3.8-27b-f16.gguf \
     models/qwen3_8_27b_UD_Q4_K_XL.gguf \
     Q4_K_M
 
 # Step 4: Run with MTP speculative decoding and reasoning control
-llama-server \
+external/llama.cpp/build/bin/llama-server \
     --model models/qwen3_8_27b_UD_Q4_K_XL.gguf \
     --spec-type draft-mtp --spec-draft-n-max 2 \
     --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
@@ -725,13 +720,13 @@ uv run python scripts/11_export_unsloth.py \
     --output-dir models/alodlm_8b_merged
 
 # Step 2: Convert to GGUF
-python3 external/llama.cpp/convert_hf_to_gguf.py \
+uv run python external/llama.cpp/convert_hf_to_gguf.py \
     models/alodlm_8b_merged \
     --outfile models/alodlm_8b_merged/alodlm-8b-f16.gguf \
     --outtype f16
 
 # Step 3: Quantize with imatrix to Q4_K_M
-llama-quantize \
+external/llama.cpp/build/bin/llama-quantize \
     models/alodlm_8b_merged/alodlm-8b-f16.gguf \
     models/alodlm_8b_Q4_K_M.gguf \
     Q4_K_M
@@ -793,7 +788,7 @@ Qwen 3.8 27B introduces native Multi-Token Prediction (MTP). Instead of predicti
 
 $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{main}}(t_{i+1}) + \lambda \mathcal{L}_{\text{MTP}}(t_{i+2} \mid t_{\le i+1})$$
 
-In [models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU/config.json](models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU/config.json), the parameter is configured as:
+In the downloaded `models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU/config.json`, the parameter is configured as:
 
 ```json
 "nextn_predict_layers": 1
@@ -819,7 +814,7 @@ Follow these exact steps to complete the merge and quantization.
 
 #### Step 1: Ensure Complete Base Checkpoint is Downloaded
 
-The local folder [models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU](models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU) must contain all 12 safetensors shards and the restored MTP weights. Verify or download remaining shards:
+The local folder `models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU` must contain all 12 safetensors shards and the restored MTP weights. Verify or download remaining shards:
 
 ```bash
 # Verify or download shards 1 through 12 and the restored MTP tensor
@@ -836,53 +831,18 @@ hf download DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensor
 
 #### Step 2: Merge Rust LoRA into DavidAU Base Weights
 
-Merge the trained adapter (`models/qwen3_8_27b_rust_lora`) into the DavidAU base checkpoint. Because the base model defines custom conditional generation, use Python with PEFT:
-
-```python
-# scripts/merge_davidau_mtp.py
-import os
-import torch
-from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from safetensors.torch import load_file, save_file
-
-base_dir = "models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU"
-adapter_dir = "models/qwen3_8_27b_rust_lora"
-merged_out = "models/qwen3_8_davidau_rust_merged"
-
-print("Loading base tokenizer...")
-tokenizer = AutoTokenizer.from_pretrained(base_dir, trust_remote_code=True)
-
-print("Loading base model in bfloat16 with device offload...")
-model = AutoModelForCausalLM.from_pretrained(
-    base_dir,
-    dtype=torch.bfloat16,
-    device_map="cpu", # Merge on CPU RAM or unified memory
-    trust_remote_code=True,
-)
-
-print("Applying Rust LoRA adapter...")
-model = PeftModel.from_pretrained(model, adapter_dir)
-
-print("Fusing LoRA weights into base model layers...")
-model = model.merge_and_unload()
-
-print(f"Saving fused model to {merged_out}...")
-model.save_pretrained(merged_out, max_shard_size="5GB")
-tokenizer.save_pretrained(merged_out)
-
-# Ensure the restored MTP sidecar is copied over
-mtp_sidecar = os.path.join(base_dir, "model-mtp-restored.safetensors")
-if os.path.exists(mtp_sidecar):
-    import shutil
-    shutil.copy2(mtp_sidecar, os.path.join(merged_out, "model-mtp-restored.safetensors"))
-    print("Copied model-mtp-restored.safetensors to merged output directory.")
-```
-
-Run the merge:
+Merge the trained adapter (`models/qwen3_8_27b_rust_lora`) with the existing
+repository exporter. Verify separately that any architecture-specific sidecar
+tensors from a community checkpoint are represented in the saved Hugging Face
+model before continuing:
 
 ```bash
-uv run python scripts/merge_davidau_mtp.py
+uv run python scripts/11_export_unsloth.py \
+  --model models/qwen3_8_27b_rust_lora \
+  --base models/DavidAU__Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NM-DAU \
+  --mode merged-hf \
+  --save-dtype bfloat16 \
+  --output-dir models/qwen3_8_davidau_rust_merged
 ```
 
 #### Step 3: Convert Merged Shards to Intermediate FP16 GGUF
@@ -890,7 +850,7 @@ uv run python scripts/merge_davidau_mtp.py
 Run llama.cpp's `convert_hf_to_gguf.py`. It automatically parses `nextn_predict_layers` from `config.json` and embeds MTP tensor metadata:
 
 ```bash
-python3 external/llama.cpp/convert_hf_to_gguf.py \
+uv run python external/llama.cpp/convert_hf_to_gguf.py \
     models/qwen3_8_davidau_rust_merged \
     --outfile models/qwen3_8_davidau_rust-f16.gguf \
     --outtype f16
@@ -913,11 +873,13 @@ Weights with high activation gradients are preserved at higher precision, while 
 Use the curated training/validation chunks from this repository:
 
 ```bash
-# 1. Prepare calibration text from the Rust dataset
-jq -r '.text' data/datasets/val.jsonl | head -n 250 > data/calibration_rust.txt
+# 1. Prepare calibration text from the Alpaca validation split
+jq -r '[.instruction, .input, .output] | map(select(length > 0)) | join("\n")' \
+  data/datasets/val.jsonl | head -n 750 > data/calibration_rust.txt
 
 # 2. Compute importance matrix with llama-imatrix
-llama-imatrix \
+cmake --build external/llama.cpp/build --config Release --target llama-imatrix -j
+external/llama.cpp/build/bin/llama-imatrix \
     -m models/qwen3_8_davidau_rust-f16.gguf \
     -f data/calibration_rust.txt \
     -o models/qwen3_8_davidau_rust.imatrix \
@@ -931,7 +893,7 @@ llama-imatrix \
 Run `llama-quantize` with `--imatrix`. Specify that `token_embd`, `output`, and `mtp` layers remain protected:
 
 ```bash
-llama-quantize \
+external/llama.cpp/build/bin/llama-quantize \
     --imatrix models/qwen3_8_davidau_rust.imatrix \
     --keep-split \
     models/qwen3_8_davidau_rust-f16.gguf \
