@@ -106,14 +106,23 @@ The repository includes a ready-to-run OpenAI-compatible server that automatical
 # Start server on port 8000
 uv run python serve_coding_agent.py \
   --model-path IFM/K2-Horizon-3.7B \
+  --model-revision <reviewed-commit> \
+  --trust-remote-code \
   --lora-path models/k2_horizon_rust_lora \
   --port 8000
 
 # 4-bit quantized mode (for 12GB VRAM GPUs):
-uv run python serve_coding_agent.py --load-in-4bit --port 8000
+uv run python serve_coding_agent.py \
+  --model-revision <reviewed-commit> \
+  --trust-remote-code \
+  --load-in-4bit \
+  --port 8000
 
 # Test directly from CLI:
-uv run python serve_coding_agent.py --test "How do I implement an async WebSocket server in Rust with Tokio and Axum?"
+uv run python serve_coding_agent.py \
+  --model-revision <reviewed-commit> \
+  --trust-remote-code \
+  --test "How do I implement an async WebSocket server in Rust with Tokio and Axum?"
 ```
 
 The server provides:

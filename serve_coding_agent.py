@@ -21,6 +21,8 @@ Usage:
     # Specify custom LoRA adapter or port:
     uv run python serve_coding_agent.py \
         --model-path IFM/K2-Horizon-3.7B \
+        --model-revision <reviewed-commit> \
+        --trust-remote-code \
         --lora-path models/k2_horizon_rust_lora \
         --port 8000
 
@@ -41,6 +43,7 @@ import time
 import uuid
 from collections.abc import Generator, Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Protocol, cast
 
 import torch
@@ -65,6 +68,18 @@ DEFAULT_LORA_MODEL = "models/k2_horizon_rust_lora"
 SERVED_MODEL_NAME = "k2-horizon-3.7b-rust-lora"
 CHUNK_OBJECT_TYPE = "chat.completion.chunk"
 CONTENT_TYPE_JSON = "application/json"
+FULL_MODEL_REVISION_PATTERN = re.compile(r"[0-9a-fA-F]{40}")
+
+
+def model_loading_options(model_path: str, model_revision: str | None) -> dict[str, Any]:
+    """Require an immutable revision before resolving a remote model."""
+    if Path(model_path).exists():
+        return {"local_files_only": True}
+    if model_revision is None or FULL_MODEL_REVISION_PATTERN.fullmatch(model_revision) is None:
+        raise ValueError(
+            "Remote model loading requires --model-revision with a full 40-character commit hash"
+        )
+    return {"revision": model_revision}
 
 
 class Tokenizer(Protocol):
@@ -182,13 +197,15 @@ class K2HorizonEngine:
         base_model_path: str = DEFAULT_BASE_MODEL,
         lora_path: str | None = DEFAULT_LORA_MODEL,
         load_in_4bit: bool = False,
-        trust_remote_code: bool = True,
+        model_revision: str | None = None,
+        trust_remote_code: bool = False,
         device: str | None = None,
     ):
         self.base_model_path = base_model_path
         self.lora_path = lora_path
         self.load_in_4bit = load_in_4bit
         self.trust_remote_code = trust_remote_code
+        load_options = model_loading_options(base_model_path, model_revision)
 
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
@@ -200,6 +217,7 @@ class K2HorizonEngine:
             tokenizer_factory.from_pretrained(
                 base_model_path,
                 trust_remote_code=trust_remote_code,
+                **load_options,
             ),
         )
         if self.tokenizer.pad_token is None:
@@ -208,6 +226,7 @@ class K2HorizonEngine:
         model_kwargs: dict[str, Any] = {
             "trust_remote_code": trust_remote_code,
             "dtype": self.dtype,
+            **load_options,
         }
 
         if self.device == "cuda":
@@ -692,6 +711,17 @@ def main():
         help="Load model in 4-bit quantization for lower VRAM usage",
     )
     parser.add_argument(
+        "--model-revision",
+        type=str,
+        default=None,
+        help="Full 40-character commit hash required when --model-path is remote",
+    )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow reviewed custom Python from the selected model revision",
+    )
+    parser.add_argument(
         "--test",
         type=str,
         default=None,
@@ -705,6 +735,8 @@ def main():
         base_model_path=args.model_path,
         lora_path=args.lora_path,
         load_in_4bit=args.load_in_4bit,
+        model_revision=args.model_revision,
+        trust_remote_code=args.trust_remote_code,
     )
 
     # One-shot test mode

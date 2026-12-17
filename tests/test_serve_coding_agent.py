@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 from jinja2 import TemplateError
 
-from serve_coding_agent import K2HorizonEngine, parse_chat_request
+from serve_coding_agent import K2HorizonEngine, model_loading_options, parse_chat_request
 
 
 @pytest.mark.parametrize(
@@ -49,3 +49,17 @@ def test_prompt_falls_back_after_jinja_template_error() -> None:
     prompt = engine.format_prompt([{"role": "user", "content": "Hello"}])
     assert "<|ifm|im_start|>user" in prompt
     assert prompt.endswith("<ifm|think>\n")
+
+
+def test_remote_model_requires_full_commit_revision() -> None:
+    with pytest.raises(ValueError, match="full 40-character commit hash"):
+        model_loading_options("IFM/K2-Horizon-3.7B", None)
+    with pytest.raises(ValueError, match="full 40-character commit hash"):
+        model_loading_options("IFM/K2-Horizon-3.7B", "main")
+
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    assert model_loading_options("IFM/K2-Horizon-3.7B", revision) == {"revision": revision}
+
+
+def test_local_model_does_not_resolve_from_hub(tmp_path) -> None:
+    assert model_loading_options(str(tmp_path), None) == {"local_files_only": True}

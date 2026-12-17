@@ -472,7 +472,10 @@ IFM K2-Horizon-3.7B is a 3.7B dense model purpose-built for agentic execution, r
 
 4. **Serve base model + LoRA for AI coding agents:**
    ```bash
-   uv run python serve_coding_agent.py --port 8000
+   uv run python serve_coding_agent.py \
+     --model-revision <reviewed-commit> \
+     --trust-remote-code \
+     --port 8000
    ```
 
 ### Training Configuration Details
@@ -582,6 +585,8 @@ Load the trained LoRA adapter directly alongside the base model to use with AI c
 # Start OpenAI-compatible agent server on port 8000
 uv run python serve_coding_agent.py \
   --model-path IFM/K2-Horizon-3.7B \
+  --model-revision <reviewed-commit> \
+  --trust-remote-code \
   --lora-path models/k2_horizon_rust_lora \
   --port 8000
 ```
